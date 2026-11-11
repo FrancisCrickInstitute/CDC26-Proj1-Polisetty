@@ -25,7 +25,6 @@ analyses/
   06_subtypes/        do cases fall into groups
   07_mimicry/         similarity to microbe proteins
   08_brain_regions/   predicted against measured tissue staining
-  09_shortlist/       shortlist and summary
 hooks/pre-commit      refuses data files
 CLAUDE.md, AGENTS.md  rules for coding agents
 requirements.txt      Python packages
