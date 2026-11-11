@@ -1,0 +1,34 @@
+# Copy to local/clean_inputs.toml and fill in. The real file is not committed.
+data_dir = "data"
+sample_column = '^S_(\d+)$'   # array column name; the group in brackets is the sample ID
+expect_people = 3
+
+[expect_groups]
+case = 2
+control = 1
+
+[arrays]
+filtered_log2 = "arrays/kept_log2.csv"
+all_spots_log2 = "arrays/all_log2.csv"
+removed = "arrays/removed.csv"
+print_amount_log2 = "arrays/print_log2.csv"
+secondary_column = "Secondary"
+print_column = "anti_gst"
+control_reason = "Assay_Control"
+
+[group]
+table = "clinical"
+column = "status"
+map = { Patient = "case", Healthy = "control" }
+
+[[tables]]
+name = "clinical"
+path = "tables/clinical.csv"
+id = "ID"
+
+[[tables]]
+name = "lab"
+path = "tables/lab.csv"
+id = "Sample"
+filter = { column = "Visit", equals = "Baseline" }   # keep only these rows
+drop = ["Visit"]
