@@ -1,0 +1,23 @@
+#!/bin/sh
+# Allow only code and docs, so an unknown file type is refused, not waved through.
+# Enable with: git config core.hooksPath hooks
+allowed='\.(py|r|rmd|qmd|ipynb|md|sh|toml|ya?ml)$|(^|/)(requirements\.txt|\.gitignore|pre-commit)$'
+bad=''
+IFS='
+'
+set -f
+for f in $(git -c core.quotePath=false diff --cached --name-only --diff-filter=d); do
+  if printf '%s\n' "$f" | grep -qE '^(data|context|results|local)/'; then
+    bad="$bad  $f (private folder)$IFS"
+  elif ! printf '%s\n' "$f" | grep -qiE "$allowed"; then
+    bad="$bad  $f (not a code or docs file type)$IFS"
+  # Notebook outputs hold real values.
+  elif printf '%s\n' "$f" | grep -qiE '\.ipynb$' && git show ":$f" | grep -q '"output_type"'; then
+    bad="$bad  $f (clear the notebook outputs first)$IFS"
+  fi
+done
+[ -z "$bad" ] && exit 0
+echo "Commit refused:" >&2
+printf '%s' "$bad" >&2
+echo "To allow a new code or docs file type, add it to 'allowed' in hooks/pre-commit." >&2
+exit 1

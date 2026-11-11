@@ -1,0 +1,27 @@
+# Study data and anything derived from it never goes into git.
+data/
+context/
+results/
+local/
+
+*.csv
+*.tsv
+*.xlsx
+*.xls
+*.sav
+*.gpr
+*.parquet
+*.rds
+*.RData
+*.pkl
+*.pptx
+*.pdf
+*.docx
+~$*
+
+.venv/
+__pycache__/
+.ipynb_checkpoints/
+.Rhistory
+.Rproj.user/
+.DS_Store
