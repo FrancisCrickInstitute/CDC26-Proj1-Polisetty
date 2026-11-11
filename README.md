@@ -36,19 +36,43 @@ local/STUDY.md        study details for people and agents                    (no
 
 Each folder in `analyses/` has a short README with its aim. Put your scripts or notebooks in the folder for your goal. Goals 3 to 5 start from goal 1. Goals 6 to 8 need the hit list from goal 4.
 
-Set the version once, at the top:
+## Load the data
+
+Goal 1 writes four CSVs to `data/clean/<version>/`. `analyses/01_clean/README.md` describes them. Set the version once, at the top, and read sample IDs as text.
 
 ```python
+import pandas as pd
+
 VERSION = "v0"
 DATA = f"data/clean/{VERSION}"
 OUT = f"results/{VERSION}/05_targets"
+
+samples = pd.read_csv(f"{DATA}/samples.csv", dtype={"sample_id": str})
+spots = pd.read_csv(f"{DATA}/spots.csv")
+log2 = pd.read_csv(f"{DATA}/log2_mfi.csv", index_col="spot_id")
+controls = pd.read_csv(f"{DATA}/controls_log2_mfi.csv")
+
+cases = samples.loc[samples.group == "case", "sample_id"]
+log2[cases]   # readings for the cases only
 ```
 
 ```r
+library(readr)
+
 version <- "v0"
 data_dir <- file.path("data/clean", version)
 out_dir <- file.path("results", version, "05_targets")
+
+samples <- read_csv(file.path(data_dir, "samples.csv"), col_types = cols(sample_id = "c"))
+spots <- read_csv(file.path(data_dir, "spots.csv"))
+log2 <- read_csv(file.path(data_dir, "log2_mfi.csv"))
+controls <- read_csv(file.path(data_dir, "controls_log2_mfi.csv"))
+
+cases <- samples$sample_id[samples$group == "case"]
+log2[, cases]   # readings for the cases only
 ```
+
+The sample columns in `log2_mfi.csv` are in the same order as the rows of `samples.csv`. In R, use `readr`. Base `read.csv` renames the sample columns.
 
 ## Rules
 
