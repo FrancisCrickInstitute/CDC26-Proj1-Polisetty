@@ -9,7 +9,7 @@ import pytest
 HERE = Path(__file__).parent
 
 
-def make_inputs(root, lab_rows):
+def make_inputs(root, lab_rows, printed_rows=4):
     (root / "data/arrays").mkdir(parents=True)
     (root / "data/tables").mkdir()
     (root / "local").mkdir()
@@ -18,7 +18,7 @@ def make_inputs(root, lab_rows):
                 "1,3,1|2,Buffer,Buffer,3.0,3.1,3.2,3.3,3.4", "1,4,1|2,ND,ND,1.0,1.0,1.0,1.0,1.0"]
     (root / "data/arrays/all_log2.csv").write_text(head + "\n".join(all_rows) + "\n")
     (root / "data/arrays/kept_log2.csv").write_text(head + "\n".join(all_rows[:2]) + "\n")
-    (root / "data/arrays/print_log2.csv").write_text(head + "\n".join(r[:-3] + "12.0" for r in all_rows) + "\n")
+    (root / "data/arrays/print_log2.csv").write_text(head + "\n".join(r[:-3] + "12.0" for r in all_rows[-printed_rows:]) + "\n")
     (root / "data/arrays/removed.csv").write_text(
         "Block,Column,Rows,Name,ID,Reason\n1,3,1|2,Buffer,Buffer,Assay_Control\n1,4,1|2,ND,ND,Sequencing_Fail\n")
     (root / "data/tables/clinical.csv").write_text("ID,status,age\n 101,Patient,30\n102,Patient,31\n1001,Healthy,32\n")
@@ -54,3 +54,10 @@ def test_stops_when_a_person_is_missing_from_a_table(tmp_path):
     result = run(tmp_path)
     assert result.returncode != 0 and "102" in result.stderr
     assert not (tmp_path / "data/clean/v0/samples.csv").exists()
+
+
+def test_stops_when_a_kept_spot_has_no_printed_amount(tmp_path):
+    make_inputs(tmp_path, "101a,Baseline,1.5\n102a,Baseline,2.5\n1001,Baseline,3.5\n", printed_rows=3)
+    result = run(tmp_path)
+    assert result.returncode != 0 and "printed amount" in result.stderr
+    assert not (tmp_path / "data/clean/v0/spots.csv").exists()

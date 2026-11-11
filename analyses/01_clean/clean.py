@@ -55,6 +55,8 @@ def clean_arrays(cfg, data_dir):
         "secondary_only_log2": kept[a["secondary_column"]],
         "print_amount_log2": kept[POSITION].merge(printed, on=POSITION, how="left", validate="1:1")[a["print_column"]],
     })
+    if spots["print_amount_log2"].isna().any():
+        raise SystemExit("A kept spot has no printed amount")
     spots["n_spots_gene"] = spots.groupby("gene")["gene"].transform("size")
     spots["n_spots_clone"] = spots.groupby("clone")["clone"].transform("size")
 
