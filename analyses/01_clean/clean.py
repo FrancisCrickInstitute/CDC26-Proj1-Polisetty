@@ -1,4 +1,4 @@
-"""Build data/clean/<version>/ from the raw files named in local/clean_inputs.toml.
+"""Build data/clean/<dataset>/ from the raw files named in local/clean_inputs.toml.
 
 Values are copied, never changed. Any mismatch between tables stops the run.
 """
@@ -120,7 +120,7 @@ Read sample_id and the sample column names as text. Do not save these files from
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--version", default="v0")
+    parser.add_argument("--dataset", default="original")
     parser.add_argument("--config", default="local/clean_inputs.toml")
     parser.add_argument("--out", default="data/clean")
     args = parser.parse_args()
@@ -130,7 +130,7 @@ def main():
     spots, readings, controls, array_columns = clean_arrays(cfg, data_dir)
     samples = clean_samples(cfg, data_dir, array_columns)
 
-    out = Path(args.out) / args.version
+    out = Path(args.out) / args.dataset
     out.mkdir(parents=True, exist_ok=True)
     for name, table in [("spots", spots), ("log2_mfi", readings), ("controls_log2_mfi", controls), ("samples", samples)]:
         table.to_csv(out / f"{name}.csv", index=False, encoding="utf-8")

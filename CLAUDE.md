@@ -6,11 +6,11 @@
   @local/STUDY.md
 - Nothing derived from the data goes into commits, PR text, issues or
   comments. Use made-up data and neutral labels there.
-- Outputs go to `results/<version>/<goal>/`, which is not committed.
+- Outputs go to `results/<dataset>/<goal>/`, which is not committed.
 
 ## Running things
 - Use R or Python, scripts or notebooks.
-- Read the cleaned CSVs from `data/clean/<version>/`. Set the version once,
+- Read the cleaned CSVs from `data/clean/<dataset>/`. Set the dataset name once,
   at the top of your script or notebook.
 - Your analysis must re-run from the top without manual steps. For a
   notebook, "Restart and run all" must work.
