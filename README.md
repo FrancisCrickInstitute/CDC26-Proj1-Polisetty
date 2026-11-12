@@ -28,8 +28,8 @@ analyses/
 hooks/pre-commit      refuses data files
 CLAUDE.md, AGENTS.md  rules for coding agents
 requirements.txt      Python packages
-data/                 raw files, and cleaned CSVs in data/clean/<version>/   (not in git)
-results/              figures and tables, in results/<version>/<goal>/        (not in git)
+data/                 raw files, and cleaned CSVs in data/clean/<dataset>/   (not in git)
+results/              figures and tables, in results/<dataset>/<goal>/        (not in git)
 local/STUDY.md        study details for people and agents                    (not in git)
 ```
 
@@ -37,14 +37,16 @@ Each folder in `analyses/` has a short README with its aim. Put your scripts or 
 
 ## Load the data
 
-Goal 1 writes four CSVs to `data/clean/<version>/`. `analyses/01_clean/README.md` describes them. Set the version once, at the top, and read sample IDs as text.
+Goal 1 writes four CSVs to `data/clean/<dataset>/`. `analyses/01_clean/README.md` describes them. Set the dataset name once, at the top, and read sample IDs as text. The datasets are `original` (the readings as cleaned) and `qc` (after quality control).
+
+The `qc` dataset has the same four files, plus two more with the same layout as `log2_mfi.csv`. `slide_centred.csv` has each slide's median subtracted. Use it to compare people at the same spot. `slide_zscore.csv` divides that by the slide's spread, which makes it a z score built from the median and MAD. Use it to decide which spots are bright on a slide. Its `spots.csv` has `flag_` columns. Drop the flagged rows before making hit lists.
 
 ```python
 import pandas as pd
 
-VERSION = "v0"
-DATA = f"data/clean/{VERSION}"
-OUT = f"results/{VERSION}/05_targets"
+DATASET = "original"
+DATA = f"data/clean/{DATASET}"
+OUT = f"results/{DATASET}/05_targets"
 
 samples = pd.read_csv(f"{DATA}/samples.csv", dtype={"sample_id": str})
 spots = pd.read_csv(f"{DATA}/spots.csv")
@@ -58,9 +60,9 @@ log2[cases]   # readings for the cases only
 ```r
 library(readr)
 
-version <- "v0"
-data_dir <- file.path("data/clean", version)
-out_dir <- file.path("results", version, "05_targets")
+dataset <- "original"
+data_dir <- file.path("data/clean", dataset)
+out_dir <- file.path("results", dataset, "05_targets")
 
 samples <- read_csv(file.path(data_dir, "samples.csv"), col_types = cols(sample_id = "c"))
 spots <- read_csv(file.path(data_dir, "spots.csv"))
@@ -76,7 +78,7 @@ The sample columns in `log2_mfi.csv` are in the same order as the rows of `sampl
 ## Rules
 
 - Nothing derived from the data goes into git or GitHub. That covers values, group sizes, file names and the study name.
-- Set the dataset version once, at the top of your script or notebook. When a corrected dataset arrives, change that line and run again.
+- Set the dataset name once, at the top of your script or notebook. To move from `original` to `qc`, change that line and run again.
 - Your analysis must run from the top with no manual steps.
 - Read sample IDs as text. Never save a data CSV from Excel, because it turns some gene names into dates.
 - Clear notebook outputs before you commit.
