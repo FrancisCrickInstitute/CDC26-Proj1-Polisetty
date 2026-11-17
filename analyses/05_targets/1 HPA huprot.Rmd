@@ -1,0 +1,996 @@
+---
+title: "HPA huprot analysis"
+output: html_notebook
+editor_options: 
+  chunk_output_type: inline
+---
+
+```{r}
+# HuProt array annotation pipeline — Steps 1–3 + visualisation
+#
+# 1. Normalise IDs         — parse Name field, flag isoforms & controls
+# 2. Annotate via UniProt  — subcellular localisation, keywords, topology
+# 3. Annotate via HPA      — brain expression, cell type, blood/CSF
+# 4. Merge & visualise     — feature overview of full 23k array
+
+#
+# Input:  raw HuProt CSV  (latin-1 encoded)
+# Output: protein_manifest.csv
+#         uniprot_annotations.csv
+#         hpa_annotations.csv
+#         feature_matrix.csv
+#         plots/  (PDF and PNG figures)
+#
+# Usage:
+#   Rscript huprot_hpa_pipeline.R \
+#     --input   raw_log2_mfi.csv \
+#     --hpa_tsv proteinatlas.tsv \
+#     --outdir  pipeline_output
+#
+
+rm(list=ls())
+
+# HPA TSV download (once, ~200 MB):
+url <- "https://www.proteinatlas.org/download/proteinatlas.tsv.zip"
+zip_path <- "proteinatlas.tsv.zip"
+
+download.file(url, destfile = zip_path, mode = "wb")
+unzip(zip_path)
+#
+# Dependencies (all CRAN):
+#   install.packages(c("readr","dplyr","stringr","tidyr","purrr",
+#                      "httr2","cli","ggplot2","patchwork","scales"))
+ 
+suppressPackageStartupMessages({
+  library(readr)
+  library(dplyr)
+  library(stringr)
+  library(tidyr)
+  library(purrr)
+  library(httr2)
+  library(cli)
+  library(ggplot2)
+  library(patchwork)
+  library(scales)
+})
+ 
+# ── Null-coalescing operator ──────────────────────────────────────────────────
+`%||%` <- function(a, b) {
+  if (!is.null(a) && length(a) > 0 && !is.na(a[[1]])) a else b
+}
+ 
+# ══════════════════════════════════════════════════════════════════════════════
+# CLI ARGUMENTS
+# ══════════════════════════════════════════════════════════════════════════════
+args <- commandArgs(trailingOnly = TRUE)
+get_arg <- function(flag, default = NULL) {
+  i <- which(args == flag)
+  if (length(i) == 0) return(default)
+  args[i + 1]
+}
+ 
+input_file  <- get_arg("--input",   "../raw_log2_mfi.csv") #change this file path 
+hpa_tsv     <- get_arg("--hpa_tsv", "proteinatlas.tsv")
+outdir      <- get_arg("--outdir",  "pipeline_output")
+batch_size  <- as.integer(get_arg("--batch_size", "200"))
+pause_sec   <- as.numeric(get_arg("--pause_sec",  "0.5"))
+ 
+dir.create(outdir, showWarnings = FALSE, recursive = TRUE)
+dir.create(file.path(outdir, "plots"), showWarnings = FALSE)
+ 
+cli_h1("HuProt → HPA annotation pipeline")
+cli_alert_info("Input    : {input_file}")
+cli_alert_info("HPA TSV  : {hpa_tsv}")
+cli_alert_info("Out dir  : {outdir}")
+```
+
+
+```{r}
+# ══════════════════════════════════════════════════════════════════════════════
+# STEP 1 — ID NORMALISATION
+# ══════════════════════════════════════════════════════════════════════════════
+cli_h2("Step 1 — ID normalisation")
+ 
+CONTROL_NAMES <- c(
+  "Lupus La", "Hep B Protein X", "Influenza A M2", "PTGS2",
+  "dsDNA", "SS-A 60kD", "TPO", "JO-1", "SCL-70"
+)
+ 
+UNIPROT_PATTERN <- paste0(
+  "^(",
+    "[OPQ][0-9][A-Z0-9]{3}[0-9]",
+    "|",
+    "[A-NR-Z][0-9](?:[A-Z][A-Z0-9]{2}[0-9]){1,2}",
+  ")(-\\d+)?$"
+)
+ 
+cli_alert("Reading {input_file} ...")
+raw <- read_csv(
+  input_file,
+  locale         = locale(encoding = "latin1"),
+  col_types      = cols(.default = col_character()),
+  show_col_types = FALSE
+)
+cli_alert_success("Loaded {nrow(raw)} rows x {ncol(raw)} columns")
+ 
+sample_cols <- names(raw)[str_starts(names(raw), "S_")]
+cli_alert_info("{length(sample_cols)} patient sample columns")
+ 
+manifest <- raw |>
+  dplyr::mutate(
+    spot_idx           = row_number() - 1L,
+    Name               = str_trim(Name),
+    is_control_antigen = Name %in% CONTROL_NAMES,
+    gene_symbol        = str_trim(str_extract(Name, "^[^|]+")),
+    uniprot_raw        = str_trim(str_extract(Name, "(?<=\\|).+")),
+    uniprot_match      = str_match(uniprot_raw, UNIPROT_PATTERN),
+    uniprot_canonical  = uniprot_match[, 2],
+    isoform_suffix     = str_remove(coalesce(uniprot_match[, 3], ""), "^-"),
+    uniprot_full       = coalesce(uniprot_match[, 1], uniprot_raw),
+    is_isoform         = !is.na(uniprot_match[, 3]),
+    parse_ok           = !is.na(uniprot_canonical)
+  ) |>
+  dplyr::select(
+    spot_idx, Block, Column, Rows, Name, ID,
+    is_control_antigen, gene_symbol,
+    uniprot_full, uniprot_canonical, isoform_suffix,
+    is_isoform, parse_ok
+  )
+ 
+n_controls <- sum(manifest$is_control_antigen)
+n_canon    <- sum(!manifest$is_isoform & manifest$parse_ok & !manifest$is_control_antigen)
+n_isoform  <- sum(manifest$is_isoform  & manifest$parse_ok & !manifest$is_control_antigen)
+n_failed   <- sum(!manifest$parse_ok   & !manifest$is_control_antigen)
+ 
+cli_alert_success("Parsed successfully : {n_canon + n_isoform}")
+cli_alert_info(   "  canonical         : {n_canon}")
+cli_alert_info(   "  isoform           : {n_isoform}")
+cli_alert_info(   "  control antigens  : {n_controls}  (flagged, kept)")
+cli_alert_warning("  parse failures    : {n_failed}")
+ 
+write_csv(manifest, file.path(outdir, "protein_manifest.csv"))
+ 
+# Accession lists for API steps
+canonical_accs <- manifest |>
+  dplyr::filter(parse_ok, !is_isoform, !is_control_antigen) |>
+  dplyr::pull(uniprot_canonical) |>
+  unique() |> sort()
+ 
+isoform_accs <- manifest |>
+  dplyr::filter(parse_ok, is_isoform, !is_control_antigen) |>
+  dplyr::pull(uniprot_full) |>
+  unique() |> sort()
+ 
+write_lines(canonical_accs, file.path(outdir, "canonical_accessions.txt"))
+write_lines(isoform_accs,   file.path(outdir, "isoform_accessions.txt"))
+cli_alert_success("Manifest written  → {file.path(outdir, 'protein_manifest.csv')}")
+cli_alert_success("{length(canonical_accs)} unique canonical accessions")
+cli_alert_success("{length(isoform_accs)} unique isoform accessions")
+```
+
+```{r}
+# ══════════════════════════════════════════════════════════════════════════════
+# STEP 2 — UNIPROT ANNOTATIONS
+# ══════════════════════════════════════════════════════════════════════════════
+cli_h2("Step 2 — UniProt annotations")
+
+# Skip unreviewed TrEMBL accessions — non-standard prefixes that time out
+# in batch queries and have minimal annotation anyway.
+is_swissprot <- function(acc) {
+  grepl("^[OPQ][0-9][A-Z0-9]{3}[0-9]$", acc) |
+  grepl("^[A-NR-Z][0-9][A-Z][A-Z0-9]{2}[0-9]$", acc)
+}
+
+accs_to_query <- canonical_accs[is_swissprot(canonical_accs)]
+accs_skipped  <- canonical_accs[!is_swissprot(canonical_accs)]
+cli_alert_info("Swiss-Prot accessions : {length(accs_to_query)}")
+cli_alert_info("TrEMBL skipped        : {length(accs_skipped)}")
+
+# Resume from saved file if it exists
+uniprot_ann_file <- file.path(outdir, "uniprot_annotations.csv")
+if (file.exists(uniprot_ann_file)) {
+  uniprot_ann   <- read_csv(uniprot_ann_file, show_col_types = FALSE)
+  accs_to_query <- setdiff(accs_to_query, uniprot_ann$uniprot_canonical)
+  cli_alert_success("Loaded {nrow(uniprot_ann)} existing annotations")
+  cli_alert_info(   "Remaining to query: {length(accs_to_query)}")
+} else {
+  uniprot_ann <- NULL
+}
+
+UNIPROT_FIELDS <- paste(c(
+  "accession", "reviewed", "id", "gene_names", "gene_primary",
+  "protein_name", "length", "protein_existence", "annotation_score",
+  "keyword", "cc_subcellular_location", "ft_transmem", "ft_signal",
+  "cc_alternative_products", "xref_hgnc"
+), collapse = ",")
+
+parse_uniprot_entry <- function(entry) {
+  if (isTRUE(entry$entryType == "Inactive")) return(NULL)
+
+  acc      <- entry$primaryAccession %||% NA_character_
+  reviewed <- isTRUE(entry$entryType == "UniProtKB reviewed (Swiss-Prot)")
+
+  gene_primary <- tryCatch(
+    entry$genes[[1]]$geneName$value %||% NA_character_,
+    error = function(e) NA_character_
+  )
+  protein_name <- tryCatch(
+    entry$proteinDescription$recommendedName$fullName$value %||%
+      entry$proteinDescription$submittedNames[[1]]$fullName$value %||%
+      NA_character_,
+    error = function(e) NA_character_
+  )
+
+  length_aa   <- as.integer(entry$sequence$length %||% NA_integer_)
+  existence   <- entry$proteinExistence %||% NA_character_
+  annot_score <- as.numeric(entry$annotationScore %||% NA_real_)
+
+  kw_values    <- tryCatch(vapply(entry$keywords, `[[`, character(1), "name"), error = function(e) character(0))
+  keywords_str <- if (length(kw_values) > 0) paste(kw_values, collapse = "; ") else NA_character_
+  kw_lc        <- tolower(keywords_str %||% "")
+
+  # Localisation flags
+  is_secreted             <- grepl("secreted",                               kw_lc)
+  is_membrane             <- grepl("membrane",                               kw_lc)
+  is_transmembrane        <- grepl("transmembrane",                          kw_lc)
+  is_nuclear              <- grepl("nucleus|nuclear",                        kw_lc)
+  is_cytoplasmic          <- grepl("cytoplasm|cytoplasmic",                  kw_lc)
+  is_mitochondrial        <- grepl("mitochondri",                            kw_lc)
+  is_er                   <- grepl("endoplasmic reticulum",                  kw_lc)
+  is_golgi                <- grepl("golgi",                                  kw_lc)
+  is_extracellular        <- grepl("extracellular",                          kw_lc)
+  is_cell_junction        <- grepl("cell junction|tight junction|adherens|gap junction", kw_lc)
+  is_vesicle              <- grepl("vesicle|endosome|lysosome",              kw_lc)
+  # Function flags
+  is_synaptic_kw          <- grepl("synapse|synaptic",                       kw_lc)
+  is_neuronal_kw          <- grepl("neuron",                                 kw_lc)
+  is_kinase               <- grepl("kinase",                                 kw_lc)
+  is_receptor             <- grepl("receptor",                               kw_lc)
+  is_ion_channel          <- grepl("ion channel|voltage-gated|ligand-gated", kw_lc)
+  is_transporter          <- grepl("transport",                              kw_lc)
+  is_transcription_factor <- grepl("transcription factor|dna-binding",       kw_lc)
+  is_ubiquitin            <- grepl("ubiquitin",                              kw_lc)
+  is_gpcr                 <- grepl("g-protein coupled",                      kw_lc)
+  is_protease             <- grepl("protease|peptidase",                     kw_lc)
+  is_cell_adhesion        <- grepl("cell adhesion",                          kw_lc)
+  is_autophagy            <- grepl("autophagy",                              kw_lc)
+  is_apoptosis            <- grepl("apoptosis",                              kw_lc)
+  is_immune               <- grepl("immunity|immune|inflammat",              kw_lc)
+  is_disease_kw           <- grepl("disease",                                kw_lc)
+
+  subcell_location <- tryCatch({
+    locs <- Filter(function(x) x$commentType == "SUBCELLULAR LOCATION", entry$comments)
+    if (length(locs) == 0) return(NA_character_)
+    all_locs <- unlist(lapply(locs, function(cc)
+      lapply(cc$subcellularLocations, function(sl) sl$location$value)))
+    paste(unique(all_locs), collapse = "; ")
+  }, error = function(e) NA_character_)
+
+  tm_count           <- tryCatch(length(Filter(function(f) f$type == "Transmembrane", entry$features)), error = function(e) 0L)
+  has_signal_peptide <- tryCatch(any(vapply(entry$features, function(f) f$type == "Signal peptide", logical(1))), error = function(e) FALSE)
+  isoform_count      <- tryCatch({
+    alt     <- Filter(function(x) x$commentType == "ALTERNATIVE PRODUCTS", entry$comments)
+    iso_ids <- unlist(lapply(alt, function(cc) cc$isoforms))
+    max(length(unique(iso_ids)), 1L)
+  }, error = function(e) 1L)
+
+  hgnc_id <- tryCatch({
+    hgnc <- Filter(function(x) x$database == "HGNC", entry$uniProtKBCrossReferences)
+    if (length(hgnc) == 0) NA_character_ else hgnc[[1]]$id
+  }, error = function(e) NA_character_)
+
+  tibble(
+    uniprot_canonical       = acc,
+    reviewed                = reviewed,
+    gene_primary            = gene_primary,
+    protein_name            = protein_name,
+    length_aa               = length_aa,
+    existence               = existence,
+    annotation_score        = annot_score,
+    keywords                = keywords_str,
+    subcell_location        = subcell_location,
+    hgnc_id                 = hgnc_id,
+    tm_count                = as.integer(tm_count),
+    has_signal_peptide      = has_signal_peptide,
+    isoform_count           = as.integer(isoform_count),
+    is_secreted             = is_secreted,
+    is_membrane             = is_membrane,
+    is_transmembrane        = is_transmembrane,
+    is_nuclear              = is_nuclear,
+    is_cytoplasmic          = is_cytoplasmic,
+    is_mitochondrial        = is_mitochondrial,
+    is_er                   = is_er,
+    is_golgi                = is_golgi,
+    is_extracellular        = is_extracellular,
+    is_cell_junction        = is_cell_junction,
+    is_vesicle              = is_vesicle,
+    is_synaptic_kw          = is_synaptic_kw,
+    is_neuronal_kw          = is_neuronal_kw,
+    is_kinase               = is_kinase,
+    is_receptor             = is_receptor,
+    is_ion_channel          = is_ion_channel,
+    is_transporter          = is_transporter,
+    is_transcription_factor = is_transcription_factor,
+    is_ubiquitin            = is_ubiquitin,
+    is_gpcr                 = is_gpcr,
+    is_protease             = is_protease,
+    is_cell_adhesion        = is_cell_adhesion,
+    is_autophagy            = is_autophagy,
+    is_apoptosis            = is_apoptosis,
+    is_immune               = is_immune,
+    is_disease_kw           = is_disease_kw
+  )
+}
+
+query_uniprot_batch <- function(batch_accs) {
+  resp <- tryCatch(
+    request("https://rest.uniprot.org/uniprotkb/search") |>
+      req_url_query(
+        query  = paste(paste0("accession:", batch_accs), collapse = " OR "),
+        fields = UNIPROT_FIELDS,
+        format = "json",
+        size   = length(batch_accs)
+      ) |>
+      req_timeout(120) |>
+      req_retry(max_tries = 3, backoff = ~ 5) |>
+      req_perform(),
+    error = function(e) { cli_alert_warning("Batch failed: {conditionMessage(e)}"); NULL }
+  )
+  if (is.null(resp)) return(NULL)
+  body <- tryCatch(resp_body_json(resp, simplifyVector = FALSE), error = function(e) NULL)
+  if (is.null(body) || length(body$results) == 0) return(NULL)
+  rows <- lapply(body$results, function(e)
+    tryCatch(parse_uniprot_entry(e), error = function(err) NULL))
+  rows <- Filter(function(x) is.data.frame(x) && nrow(x) > 0, rows)
+  if (length(rows) == 0) return(NULL)
+  dplyr::bind_rows(rows)
+}
+
+if (length(accs_to_query) > 0) {
+  batch_size <- 50
+  batches    <- split(accs_to_query, ceiling(seq_along(accs_to_query) / batch_size))
+  up_results <- vector("list", length(batches))
+
+  cli_progress_bar("Querying UniProt", total = length(accs_to_query))
+  for (i in seq_along(batches)) {
+    res <- query_uniprot_batch(batches[[i]])
+    if (!is.null(res) && nrow(res) > 0) up_results[[i]] <- res
+    cli_progress_update(set = min(i * batch_size, length(accs_to_query)))
+    if (i < length(batches)) Sys.sleep(pause_sec)
+  }
+  cli_progress_done()
+
+  uniprot_ann <- dplyr::bind_rows(uniprot_ann, dplyr::bind_rows(up_results))
+
+  # One top-up pass for any that timed out
+  missing_up <- setdiff(accs_to_query, uniprot_ann$uniprot_canonical)
+  if (length(missing_up) > 0) {
+    cli_alert("Top-up pass for {length(missing_up)} timed-out accessions ...")
+    batches2    <- split(missing_up, ceiling(seq_along(missing_up) / batch_size))
+    up_results2 <- vector("list", length(batches2))
+    cli_progress_bar("Top-up", total = length(missing_up))
+    for (i in seq_along(batches2)) {
+      res <- query_uniprot_batch(batches2[[i]])
+      if (!is.null(res) && nrow(res) > 0) up_results2[[i]] <- res
+      cli_progress_update(set = min(i * batch_size, length(missing_up)))
+      if (i < length(batches2)) Sys.sleep(1)
+    }
+    cli_progress_done()
+    uniprot_ann <- dplyr::bind_rows(uniprot_ann, dplyr::bind_rows(Filter(Negate(is.null), up_results2)))
+  }
+
+  write_csv(uniprot_ann, uniprot_ann_file)
+} else {
+  cli_alert_success("All Swiss-Prot accessions already annotated — skipping query")
+}
+
+final_missing <- setdiff(accs_to_query, uniprot_ann$uniprot_canonical)
+cli_alert_success("Annotated : {nrow(uniprot_ann)}")
+cli_alert_info(   "Missing   : {length(final_missing)}  (Swiss-Prot timeouts)")
+cli_alert_info(   "Skipped   : {length(accs_skipped)}  (unreviewed TrEMBL)")
+if (length(final_missing) > 0)
+  write_lines(final_missing, file.path(outdir, "uniprot_missing.txt"))
+cli_alert_success("Written → {uniprot_ann_file}")
+```
+
+```{r}
+# ══════════════════════════════════════════════════════════════════════════════
+# STEP 3 — HPA ANNOTATIONS
+# ══════════════════════════════════════════════════════════════════════════════
+cli_h2("Step 3 — Human Protein Atlas annotations")
+ 
+if (!file.exists(hpa_tsv)) {
+  cli_alert_danger("HPA TSV not found: {hpa_tsv}")
+  cli_alert_info("Download with:")
+  cli_alert_info("  wget https://www.proteinatlas.org/download/proteinatlas.tsv.zip && unzip proteinatlas.tsv.zip")
+  stop("HPA TSV missing — cannot continue.")
+}
+ 
+cli_alert("Reading HPA TSV (this may take a moment) ...")
+ 
+# HPA columns — focused on brain expression, cell type, and antibody accessibility
+# Exact column names from proteinatlas.tsv header (units are pg/L not pg/mL)
+# Full column list: https://www.proteinatlas.org/about/download
+HPA_COLS <- c(
+  # ── Identity & function ──────────────────────────────────────────────────────
+  "Gene",
+  "Uniprot",
+  "Protein class",
+  "Biological process",
+  "Molecular function",
+  "Disease involvement",
+
+  # ── Brain specificity — snRNA-seq ────────────────────────────────────────────
+  "RNA single nuclei brain specificity",
+  "RNA single nuclei brain specific nCPM",
+  "RNA single nuclei brain neurons specificity",
+  "RNA single nuclei brain neurons specific nCPM",
+
+  # ── Brain regional (bulk) ────────────────────────────────────────────────────
+  "RNA brain regional specificity",
+  "RNA brain regional specific nTPM",
+  "Brain expression cluster",
+
+  # ── Cell type (whole body) ───────────────────────────────────────────────────
+  "RNA single cell type specificity",
+  "RNA single cell type specific nCPM",
+  "RNA single cell type group specificity",
+  "RNA single cell type group specific nCPM",
+
+  # ── Protein-level expression (IHC) ──────────────────────────────────────────
+  "Protein cell type specificity",
+  "Protein cell type specific Intensity",
+  "Protein tissue specificity",
+  "Protein tissue specific Intensity",
+  "RNA tissue cell type enrichment",
+
+  # ── Antibody accessibility ───────────────────────────────────────────────────
+  "Subcellular main location",
+  "Subcellular additional location",
+  "Subcellular location",
+  "Secretome location",
+  "Secretome function",
+  "Membrane proteins predicted by MDM",
+
+  # ── CSF / blood ─────────────────────────────────────────────────────────────
+  "Blood concentration - Conc. blood IM [pg/L]",
+  "Blood concentration - Conc. blood MS [pg/L]",
+
+  # ── Evidence ─────────────────────────────────────────────────────────────────
+  "Reliability (IH)",
+  "Reliability (IF)",
+  
+  "Blood expression cluster",
+"Tissue expression cluster",
+"Brain expression cluster",
+"Cell line expression cluster",
+"Single cell expression cluster"
+)
+ 
+hpa_raw <- read_tsv(
+  hpa_tsv,
+  col_types      = cols(.default = col_character()),
+  show_col_types = FALSE
+)
+cli_alert_success("HPA: {nrow(hpa_raw)} genes, {ncol(hpa_raw)} columns")
+ 
+# Keep only columns that exist in this version of the TSV
+hpa_cols_present <- intersect(HPA_COLS, names(hpa_raw))
+missing_hpa_cols <- setdiff(HPA_COLS, names(hpa_raw))
+if (length(missing_hpa_cols) > 0)
+  cli_alert_warning("HPA columns not in this TSV version (skipped): {paste(missing_hpa_cols, collapse=', ')}")
+ 
+hpa <- hpa_raw |>
+  dplyr::select(dplyr::all_of(hpa_cols_present)) |>
+  dplyr::rename_with(~ str_replace_all(.x, "[^A-Za-z0-9]", "_") |> str_to_lower()) |>
+  dplyr::rename_with(~ str_replace_all(.x, "_+", "_")) |>
+  dplyr::rename_with(~ str_remove(.x, "_$"))
+ 
+# Normalise HPA gene column name after rename
+gene_col <- names(hpa)[1]   # should be "gene" after rename
+ 
+# Join manifest → HPA on gene symbol
+# HPA is gene-level; isoforms collapse to same row
+hpa_ann <- manifest |>
+  dplyr::filter(!is_control_antigen) |>
+  dplyr::select(spot_idx, gene_symbol, uniprot_canonical, is_isoform) |>
+  dplyr::left_join(hpa, by = setNames(gene_col, "gene_symbol")) |>
+  dplyr::distinct(spot_idx, .keep_all = TRUE)
+ 
+n_matched   <- sum(!is.na(hpa_ann[[names(hpa)[2]]]))   # any HPA column populated
+n_unmatched <- sum(is.na(hpa_ann[[names(hpa)[2]]]))
+ 
+cli_alert_success("HPA: matched {n_matched} spots, unmatched {n_unmatched}")
+write_csv(hpa_ann, file.path(outdir, "hpa_annotations.csv"))
+cli_alert_success("Written → {file.path(outdir, 'hpa_annotations.csv')}")
+```
+
+
+```{r}
+# ══════════════════════════════════════════════════════════════════════════════
+# STEP 4 — MERGE INTO FEATURE MATRIX
+# ══════════════════════════════════════════════════════════════════════════════
+cli_h2("Step 4 — Merging into feature matrix")
+ 
+feature_matrix <- manifest |>
+  dplyr::left_join(uniprot_ann, by = "uniprot_canonical") |>
+  dplyr::left_join(
+    hpa_ann |> dplyr::select(-gene_symbol, -uniprot_canonical, -is_isoform),
+    by = "spot_idx"
+  )
+ 
+write_csv(feature_matrix, file.path(outdir, "feature_matrix.csv"))
+cli_alert_success("Feature matrix: {nrow(feature_matrix)} rows x {ncol(feature_matrix)} columns")
+cli_alert_success("Written → {file.path(outdir, 'feature_matrix.csv')}")
+```
+
+
+```{r}
+# ══════════════════════════════════════════════════════════════════════════════
+# STEP 5 — VISUALISATION
+# ══════════════════════════════════════════════════════════════════════════════
+cli_h2("Step 5 — Visualisation")
+
+fm <- feature_matrix |> dplyr::filter(!is_control_antigen, parse_ok)
+
+theme_huprot <- theme_minimal(base_size = 11) +
+  theme(
+    plot.title       = element_text(face = "bold", size = 12),
+    plot.subtitle    = element_text(size = 9, colour = "grey40"),
+    axis.text        = element_text(size = 9),
+    panel.grid.minor = element_blank()
+  )
+
+anno_theme  <- theme(
+  plot.title    = element_text(face = "bold", size = 14),
+  plot.subtitle = element_text(size = 10, colour = "grey40")
+)
+subtitle_txt <- sprintf("n = %s array spots  |  UniProt + HPA annotations", comma(nrow(fm)))
+
+# Helper: explode a delimited column and count terms
+explode_col <- function(df, col, sep = ",", top_n = 20) {
+  df |>
+    dplyr::filter(!is.na(.data[[col]])) |>
+    dplyr::mutate(term = str_split(.data[[col]], sep)) |>
+    tidyr::unnest(term) |>
+    dplyr::mutate(term = str_trim(term)) |>
+    dplyr::filter(nchar(term) > 0) |>
+    dplyr::count(term, sort = TRUE) |>
+    dplyr::slice_head(n = top_n)
+}
+
+# Helper: parse "CellType: value; CellType: value" strings → long tibble
+parse_value_pairs <- function(df, col, sep = ";") {
+  df |>
+    dplyr::filter(!is.na(.data[[col]])) |>
+    dplyr::mutate(pair = str_split(.data[[col]], sep)) |>
+    tidyr::unnest(pair) |>
+    dplyr::mutate(
+      pair     = str_trim(pair),
+      celltype = str_trim(str_extract(pair, "^[^:]+")),
+      value    = as.numeric(str_extract(pair, "[0-9.]+$"))
+    ) |>
+    dplyr::filter(!is.na(value), nchar(celltype) > 0)
+}
+
+# Helper: simple bar from pre-counted data
+bar_plot <- function(d, x_col = "term", y_col = "n", fill,
+                     title, subtitle = NULL, x_label = "Proteins") {
+  ggplot(d, aes(x = reorder(.data[[x_col]], .data[[y_col]]),
+                y = .data[[y_col]])) +
+    geom_col(fill = fill, width = 0.7) +
+    geom_text(aes(label = comma(.data[[y_col]])), hjust = -0.1, size = 3) +
+    coord_flip() +
+    scale_y_continuous(expand = expansion(mult = c(0, 0.2)), labels = comma) +
+    labs(title = title, subtitle = subtitle, x = NULL, y = x_label) +
+    theme_huprot
+}
+
+# ── Plot 1: Array composition ─────────────────────────────────────────────────
+p1_data <- manifest |>
+  dplyr::mutate(type = case_when(
+    is_control_antigen        ~ "Control antigen",
+    !parse_ok                 ~ "Parse failure",
+    is_isoform & parse_ok     ~ "Isoform",
+    TRUE                      ~ "Canonical"
+  )) |>
+  dplyr::count(type)
+
+p1 <- ggplot(p1_data, aes(x = reorder(type, n), y = n, fill = type)) +
+  geom_col(width = 0.6, show.legend = FALSE) +
+  geom_text(aes(label = comma(n)), hjust = -0.1, size = 3.5) +
+  coord_flip() +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.15)), labels = comma) +
+  scale_fill_manual(values = c(
+    "Canonical"       = "#4E79A7",
+    "Isoform"         = "#76B7B2",
+    "Parse failure"   = "#E15759",
+    "Control antigen" = "#F28E2B"
+  )) +
+  labs(title = "Array composition", x = NULL, y = "Spots") +
+  theme_huprot
+
+# ── Plot 2: HPA protein class ─────────────────────────────────────────────────
+BORING_CLASSES <- c(
+  "Predicted intracellular proteins",
+  "Housekeeping proteins",
+  "Human disease related genes"
+)
+
+protein_class_col <- names(fm)[str_detect(names(fm), "^protein_class$")]
+
+p2 <- if (length(protein_class_col) == 1) {
+  pc_data <- explode_col(fm, protein_class_col, sep = ",", top_n = 30) |>
+    dplyr::filter(!term %in% BORING_CLASSES) |>
+    dplyr::slice_head(n = 20)
+  bar_plot(pc_data, fill = "#4E79A7",
+           title    = "HPA protein class",
+           subtitle = "Top 20 — generic catch-alls excluded")
+} else {
+  ggplot() +
+    annotate("text", x = .5, y = .5, label = "protein_class not found", colour = "grey50") +
+    theme_void() + labs(title = "HPA protein class")
+}
+
+# ── Plot 3: UniProt keyword flags ─────────────────────────────────────────────
+flag_cols <- c(
+  "Secreted"             = "is_secreted",
+  "Membrane"             = "is_membrane",
+  "Transmembrane"        = "is_transmembrane",
+  "Extracellular"        = "is_extracellular",
+  "Cell junction"        = "is_cell_junction",
+  "Vesicle/endosome"     = "is_vesicle",
+  "Nuclear"              = "is_nuclear",
+  "Cytoplasmic"          = "is_cytoplasmic",
+  "Mitochondrial"        = "is_mitochondrial",
+  "ER"                   = "is_er",
+  "Golgi"                = "is_golgi",
+  "Synaptic"             = "is_synaptic_kw",
+  "Neuronal"             = "is_neuronal_kw",
+  "Receptor"             = "is_receptor",
+  "Kinase"               = "is_kinase",
+  "Ion channel"          = "is_ion_channel",
+  "GPCR"                 = "is_gpcr",
+  "Transporter"          = "is_transporter",
+  "Protease"             = "is_protease",
+  "Cell adhesion"        = "is_cell_adhesion",
+  "Transcription factor" = "is_transcription_factor",
+  "Ubiquitin"            = "is_ubiquitin",
+  "Immune"               = "is_immune",
+  "Apoptosis"            = "is_apoptosis",
+  "Disease"              = "is_disease_kw"
+)
+
+flag_data <- purrr::map_dfr(names(flag_cols), function(label) {
+  col <- flag_cols[[label]]
+  if (!col %in% names(fm)) return(NULL)
+  tibble(label = label,
+         n     = sum(fm[[col]], na.rm = TRUE),
+         total = sum(!is.na(fm[[col]])))
+}) |>
+  dplyr::mutate(pct = n / total * 100)
+
+p3 <- ggplot(flag_data, aes(x = reorder(label, pct), y = pct)) +
+  geom_col(fill = "#59A14F", width = 0.7) +
+  geom_text(aes(label = sprintf("%.1f%%", pct)), hjust = -0.1, size = 3) +
+  coord_flip() +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.15)), limits = c(0, 100)) +
+  labs(title    = "UniProt keyword flags",
+       subtitle = "% of annotated proteins",
+       x = NULL, y = "% proteins") +
+  theme_huprot
+
+# ── Plot 4: snRNA brain cell types ────────────────────────────────────────────
+sn_cpm_col <- names(fm)[str_detect(names(fm), "rna_single_nuclei_brain_specific_ncpm$")]
+
+p4 <- if (length(sn_cpm_col) == 1) {
+  ct_data <- parse_value_pairs(fm, sn_cpm_col) |>
+    dplyr::count(celltype, sort = TRUE) |>
+    dplyr::slice_head(n = 20)
+  bar_plot(ct_data, x_col = "celltype", y_col = "n",
+           fill     = "#B07AA1",
+           title    = "snRNA brain: enriched cell types",
+           subtitle = "No. proteins with enrichment per brain cell type")
+} else {
+  ggplot() +
+    annotate("text", x = .5, y = .5, label = "snRNA brain nCPM not found", colour = "grey50") +
+    theme_void() + labs(title = "snRNA brain cell types")
+}
+
+# ── Plot 5: snRNA brain neurons cell types ────────────────────────────────────
+sn_neuron_col <- names(fm)[str_detect(names(fm), "rna_single_nuclei_brain_neurons_specific_ncpm$")]
+
+p5 <- if (length(sn_neuron_col) == 1) {
+  neuron_data <- parse_value_pairs(fm, sn_neuron_col) |>
+    dplyr::count(celltype, sort = TRUE) |>
+    dplyr::slice_head(n = 20)
+  bar_plot(neuron_data, x_col = "celltype", y_col = "n",
+           fill     = "#F28E2B",
+           title    = "snRNA brain neurons: enriched subtypes",
+           subtitle = "No. proteins with enrichment per neuron subtype")
+} else {
+  ggplot() +
+    annotate("text", x = .5, y = .5, label = "snRNA neurons nCPM not found", colour = "grey50") +
+    theme_void() + labs(title = "snRNA brain neurons")
+}
+
+# ── Plot 6: HPA subcellular main location ─────────────────────────────────────
+subcell_col <- names(fm)[str_detect(names(fm), "subcellular_main_location$")]
+
+p6 <- if (length(subcell_col) == 1) {
+  bar_plot(
+    explode_col(fm, subcell_col, sep = ",", top_n = 20),
+    fill = "#76B7B2",
+    title    = "Subcellular main location (HPA)",
+    subtitle = "Top 20 terms"
+  )
+} else {
+  bar_plot(
+    explode_col(fm, "subcell_location", sep = ";", top_n = 20),
+    fill = "#76B7B2",
+    title    = "Subcellular localisation (UniProt)",
+    subtitle = "Top 20 terms"
+  )
+}
+
+# ── Plot 7: Brain regional nTPM ───────────────────────────────────────────────
+brain_reg_col <- names(fm)[str_detect(names(fm), "rna_brain_regional_specific_ntpm$")]
+
+p7 <- if (length(brain_reg_col) == 1) {
+  reg_data <- parse_value_pairs(fm, brain_reg_col, sep = ";") |>
+    dplyr::count(celltype, sort = TRUE) |>
+    dplyr::slice_head(n = 20) |>
+    dplyr::rename(term = celltype)
+  bar_plot(reg_data, fill = "#EDC948",
+           title    = "Brain regional enrichment (bulk RNA)",
+           subtitle = "No. proteins enriched per brain region")
+} else {
+  ggplot() +
+    annotate("text", x = .5, y = .5, label = "Brain regional nTPM not found", colour = "grey50") +
+    theme_void() + labs(title = "Brain regional enrichment")
+}
+
+# ── Plot 8: Protein tissue intensity ─────────────────────────────────────────
+prot_tissue_col <- names(fm)[str_detect(names(fm), "protein_tissue_specific_intensity$")]
+
+p8 <- if (length(prot_tissue_col) == 1) {
+  tis_data <- parse_value_pairs(fm, prot_tissue_col, sep = ";") |>
+    dplyr::count(celltype, sort = TRUE) |>
+    dplyr::slice_head(n = 20) |>
+    dplyr::rename(term = celltype)
+  bar_plot(tis_data, fill = "#FF9DA7",
+           title    = "Protein tissue specificity (IHC)",
+           subtitle = "No. proteins with tissue-specific intensity")
+} else {
+  ggplot() +
+    annotate("text", x = .5, y = .5, label = "Protein tissue intensity not found", colour = "grey50") +
+    theme_void() + labs(title = "Protein tissue specificity")
+}
+
+# ── Plot 9: Co-expression clusters across all contexts ───────────────────────
+cluster_cols <- c(
+  "Blood"       = names(fm)[str_detect(names(fm), "blood_expression_cluster$")],
+  "Tissue"      = names(fm)[str_detect(names(fm), "tissue_expression_cluster$")],
+  "Brain"       = names(fm)[str_detect(names(fm), "brain_expression_cluster$")],
+  "Cell line"   = names(fm)[str_detect(names(fm), "cell_line_expression_cluster$")],
+  "Single cell" = names(fm)[str_detect(names(fm), "single_cell_expression_cluster$")]
+)
+cluster_cols <- cluster_cols[nchar(cluster_cols) > 0]
+
+p9 <- if (length(cluster_cols) > 0) {
+  cluster_long <- purrr::map_dfr(names(cluster_cols), function(type) {
+    col <- cluster_cols[[type]]
+    fm |>
+      dplyr::filter(!is.na(.data[[col]])) |>
+      dplyr::mutate(
+        full_desc    = str_trim(str_extract(.data[[col]], "(?<=:\\s).+")),
+        cell_type    = str_trim(str_extract(full_desc, "^.+?(?=\\s-\\s)")),
+        cluster_type = type
+      ) |>
+      dplyr::select(spot_idx, cluster_type, cell_type)
+  }) |>
+    dplyr::filter(
+      !is.na(cell_type),
+      !str_detect(cell_type, "^Non-specific"),
+      nchar(cell_type) > 0
+    ) |>
+    dplyr::count(cluster_type, cell_type, sort = TRUE) |>
+    dplyr::group_by(cluster_type) |>
+    dplyr::slice_max(n, n = 10) |>
+    dplyr::ungroup()
+
+  ggplot(cluster_long,
+      aes(x = reorder(cell_type, n), y = n, fill = cluster_type)) +
+    geom_col(width = 0.7) +
+    coord_flip() +
+    facet_wrap(~ cluster_type, scales = "free", ncol = 2) +
+    scale_fill_manual(values = c(
+      "Blood"       = "#E15759",
+      "Tissue"      = "#4E79A7",
+      "Brain"       = "#B07AA1",
+      "Cell line"   = "#76B7B2",
+      "Single cell" = "#F28E2B"
+    )) +
+    scale_y_continuous(expand = expansion(mult = c(0, 0.2)), labels = comma) +
+    labs(
+      title    = "Co-expression clusters across contexts (HPA)",
+      subtitle = "Top 10 cell types per cluster type — non-specific excluded",
+      x = NULL, y = "Proteins"
+    ) +
+    theme_huprot +
+    theme(legend.position = "none")
+} else {
+  ggplot() +
+    annotate("text", x = .5, y = .5, label = "Cluster columns not found", colour = "grey50") +
+    theme_void() + labs(title = "Co-expression clusters")
+}
+
+# ── Compose and save — 3 pages ────────────────────────────────────────────────
+page1 <- (p1 + p2) / (p3 + p4) +
+  plot_annotation(title    = "HuProt array — feature overview (1/3)",
+                  subtitle = subtitle_txt, theme = anno_theme)
+
+page2 <- (p5 + p6) / (p7 + p8) +
+  plot_annotation(title    = "HuProt array — feature overview (2/3)",
+                  subtitle = subtitle_txt, theme = anno_theme)
+
+page3 <- p9 +
+  plot_annotation(title    = "HuProt array — feature overview (3/3)",
+                  subtitle = subtitle_txt, theme = anno_theme)
+
+for (pg in list(list(page1, "p1"), list(page2, "p2"), list(page3, "p3"))) {
+  ggsave(file.path(outdir, "plots", sprintf("array_overview_%s.pdf", pg[[2]])),
+         pg[[1]], width = 16, height = 14)
+  ggsave(file.path(outdir, "plots", sprintf("array_overview_%s.png", pg[[2]])),
+         pg[[1]], width = 16, height = 14, dpi = 150)
+}
+
+cli_alert_success("Plots saved → {file.path(outdir, 'plots')}")
+```
+```{r}
+# ══════════════════════════════════════════════════════════════════════════════
+# DOT PLOT: snRNA brain cell types × brain regions
+# ══════════════════════════════════════════════════════════════════════════════
+
+CELL_TYPE_GROUPS <- c(
+  "Excitatory"                           = "Neuronal",
+  "Inhibitory"                           = "Neuronal",
+  "Other Neuron"                         = "Neuronal",
+  "Specialized neurotransmitter neurons" = "Neuronal",
+  "Neurosecretory"                       = "Neuronal",
+  "Astrocytes"                           = "Glial",
+  "Bergmann glia"                        = "Glial",
+  "Oligodendrocytes"                     = "Glial",
+  "Oligodendrocyte progenitor cells"     = "Glial",
+  "Microglia"                            = "Glial",
+  "Ependymal cells"                      = "Ciliated",
+  "Choroid plexus epithelial cells"      = "Ciliated",
+  "Lymphocytes"                          = "Blood & Immune",
+  "Macrophages & Monocytes"              = "Blood & Immune",
+  "Vascular endothelial cells"           = "Endothelial & Mural",
+  "Pericytes"                            = "Endothelial & Mural",
+  "Vascular smooth muscle cells"         = "Endothelial & Mural",
+  "Fibroblasts"                          = "Mesenchymal",
+  "Schwann cells"                        = "Mesenchymal"
+)
+
+GROUP_COLOURS <- c(
+  "Neuronal"            = "#E8B84B",
+  "Glial"               = "#5A7A3A",
+  "Ciliated"            = "#7BC67E",
+  "Blood & Immune"      = "#C0392B",
+  "Endothelial & Mural" = "#7D3C98",
+  "Mesenchymal"         = "#A04000"
+)
+
+sn_col  <- names(fm)[str_detect(names(fm), "rna_single_nuclei_brain_specific_ncpm$")]
+reg_col <- names(fm)[str_detect(names(fm), "rna_brain_regional_specific_ntpm$")]
+
+# Parse both columns → long format
+ct_long <- parse_value_pairs(fm, sn_col, sep = ";") |>
+  dplyr::rename(cell_type = celltype, ncpm = value)
+
+reg_long <- parse_value_pairs(fm, reg_col, sep = ";") |>
+  dplyr::rename(region = celltype, ntpm = value) |>
+  dplyr::mutate(region = str_to_title(region))
+
+# Cross matrix: proteins enriched in each cell type × region combo
+dot_matrix <- ct_long |>
+  dplyr::select(spot_idx, cell_type, ncpm) |>
+  dplyr::inner_join(
+    reg_long |> dplyr::select(spot_idx, region, ntpm),
+    by = "spot_idx"
+  ) |>
+  dplyr::group_by(cell_type, region) |>
+  dplyr::summarise(
+    n_proteins = n(),
+    mean_ncpm  = mean(ncpm, na.rm = TRUE),
+    .groups    = "drop"
+  ) |>
+  dplyr::mutate(
+    group = dplyr::coalesce(CELL_TYPE_GROUPS[cell_type], "Other")
+  )
+
+# Cell type order: by group
+ct_order <- names(CELL_TYPE_GROUPS)[names(CELL_TYPE_GROUPS) %in% unique(dot_matrix$cell_type)]
+
+# Region order: anatomical top → bottom
+region_order <- c(
+  "Cerebral Cortex", "Hippocampal Formation", "Amygdala",
+  "Basal Ganglia", "Thalamus", "Hypothalamus",
+  "Midbrain", "Cerebellum", "Pons",
+  "Medulla Oblongata", "Spinal Cord"
+)
+region_order <- region_order[region_order %in% unique(dot_matrix$region)]
+
+dot_matrix <- dot_matrix |>
+  dplyr::mutate(
+    cell_type = factor(cell_type, levels = ct_order),
+    region    = factor(region,    levels = rev(region_order))
+  )
+
+# Top bar: mean nCPM per cell type
+top_bar <- ct_long |>
+  dplyr::group_by(cell_type) |>
+  dplyr::summarise(mean_ncpm = mean(ncpm, na.rm = TRUE), .groups = "drop") |>
+  dplyr::filter(cell_type %in% ct_order) |>
+  dplyr::mutate(
+    cell_type = factor(cell_type, levels = ct_order),
+    group     = dplyr::coalesce(CELL_TYPE_GROUPS[as.character(cell_type)], "Other")
+  )
+
+p_top <- ggplot(top_bar, aes(x = cell_type, y = mean_ncpm, fill = group)) +
+  geom_col(width = 0.7, show.legend = TRUE) +
+  scale_fill_manual(values = GROUP_COLOURS, name = NULL) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.1)), labels = comma) +
+  labs(x = NULL, y = "Mean nCPM") +
+  theme_huprot +
+  theme(
+    axis.text.x        = element_blank(),
+    axis.ticks.x       = element_blank(),
+    panel.grid.major.x = element_blank(),
+    legend.position    = "right",
+    legend.text        = element_text(size = 8)
+  )
+
+# Dot matrix panel
+p_dots <- ggplot(dot_matrix,
+    aes(x = cell_type, y = region,
+        size = n_proteins, colour = group)) +
+  geom_point(alpha = 0.85) +
+  scale_colour_manual(values = GROUP_COLOURS, name = NULL) +
+  scale_size_continuous(
+    name   = "No. proteins",
+    range  = c(1, 12),
+    labels = comma
+  ) +
+  labs(x = NULL, y = NULL) +
+  theme_huprot +
+  theme(
+    axis.text.x        = element_text(angle = 45, hjust = 1, size = 8),
+    panel.grid.major   = element_line(colour = "grey90", linewidth = 0.3),
+    legend.position    = "right",
+    legend.text        = element_text(size = 8)
+  )
+
+# Combine: bar on top, dots below
+p_dotplot <- p_top / p_dots +
+  plot_layout(heights = c(1, 3), guides = "collect") +
+  plot_annotation(
+    title    = "HuProt array — snRNA brain cell type × region",
+    subtitle = sprintf("n = %s array spots with brain snRNA enrichment data",
+                       comma(n_distinct(ct_long$spot_idx))),
+    theme    = theme(
+      plot.title    = element_text(face = "bold", size = 13),
+      plot.subtitle = element_text(size = 9, colour = "grey40")
+    )
+  )
+
+ggsave(file.path(outdir, "plots", "brain_dotplot.pdf"),
+       p_dotplot, width = 14, height = 10)
+ggsave(file.path(outdir, "plots", "brain_dotplot.png"),
+       p_dotplot, width = 14, height = 10, dpi = 150)
+
+p_dotplot
+```
+

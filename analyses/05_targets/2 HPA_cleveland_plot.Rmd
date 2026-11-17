@@ -1,0 +1,954 @@
+---
+title: "HPA cleveland plot"
+output: html_notebook
+editor_options: 
+  chunk_output_type: inline
+---
+
+```{r setup, message=FALSE}
+
+# Make Cleveland plots of Human Protein Atlas annotations 
+#Run this after adding the HPA annotations in 1 HPA huprot.Rmd
+
+
+rm(list=ls())
+suppressPackageStartupMessages({
+  library(readr)
+  library(dplyr)
+  library(tidyr)
+  library(stringr)
+  library(purrr)
+  library(ggplot2)
+  library(scales)
+  library(cli)
+})
+
+# ── Parameters — edit these ───────────────────────────────────────────────────
+ranks_file    <- "within_sample_top100_ranks.csv" #change this depending on hit list 
+mfi_file      <- "slide_centred.csv"   # centred log2 MFI; only used for the per-protein plots
+samples_file  <- "samples.csv"
+features_file <- "pipeline_output/feature_matrix.csv"
+outdir        <- "pipeline_output"
+top_k         <- 100    # hit = rank 1..top_k within a sample (max 100)
+min_n         <- 5      # min spots on the array for a category to be shown
+top_n         <- 25     # max categories per Cleveland plot
+fdr_cutoff    <- 0.05   # FDR threshold for significance
+
+# Which annotation types to show in the per-patient and per-protein plots.
+# NULL = every type; e.g. "brain_cluster" = HPA brain expression clusters only.
+# Types: subcell, protein_class, flags, brain_celltypes, brain_neurons,
+#        brain_region, tissue, brain_cluster
+focus_types   <- "tissue"
+
+# Per-protein plots (last section)
+top_proteins  <- 20            # proteins shown per category (Inf = all in the hit list)
+rank_by       <- "significance" # "significance" = smallest cases-vs-controls p-value first
+                               # "frequency"  = hit in the most samples overall
+                               # "difference" = biggest gap in hit rate, cases minus controls
+plot_shape    <- "box"         # "box" or "violin"
+protein_fdr   <- 0.05          # per-protein test (cases vs controls): significance cutoff
+protein_adj   <- "BH"          # multiple-testing correction across the hit-list proteins in a category
+                               # ("BH" = FDR, "none" = raw p-values)
+```
+
+```{r load}
+ranks    <- read_csv(ranks_file,    show_col_types = FALSE)
+samples  <- read_csv(samples_file,  show_col_types = FALSE)
+features <- read_csv(features_file, show_col_types = FALSE)
+
+cat("Ranks:", nrow(ranks), "spots ×", ncol(ranks)-2, "samples\n")
+cat("Samples:", nrow(samples), "\n")
+cat("Features:", nrow(features), "×", ncol(features), "\n")
+```
+
+```{r hits}
+# ── Hit calling from within-sample ranks ──────────────────────────────────────
+# ranks file: one row per spot, one column per sample.
+# Value = that spot's rank by MFI within the sample (1 = strongest),
+# 0 = outside the sample's top 100. A spot is a hit in a sample if its
+# rank is between 1 and top_k. Every sample therefore has ~top_k hits.
+samples <- samples |> dplyr::mutate(col_name = as.character(sample_id))
+matched <- intersect(setdiff(names(ranks), c("spot_id", "Gene")), samples$col_name)
+stopifnot(length(matched) == nrow(samples))
+
+rank_mat <- ranks |>
+  dplyr::select(spot_id, dplyr::all_of(matched)) |>
+  tibble::column_to_rownames("spot_id") |>
+  as.matrix()
+hit_mat <- rank_mat >= 1 & rank_mat <= top_k
+
+case_cols    <- intersect(samples$col_name[samples$group == "case"],    colnames(hit_mat))
+control_cols <- intersect(samples$col_name[samples$group == "control"], colnames(hit_mat))
+
+is_case_hit    <- rowSums(hit_mat[, case_cols,    drop = FALSE]) >= 1
+is_control_hit <- rowSums(hit_mat[, control_cols, drop = FALSE]) >= 1
+
+hit_label <- sprintf("hit = top %d by MFI within a sample", top_k)
+cat("Hits per sample:", paste(range(colSums(hit_mat)), collapse = "-"),
+    "| spots hit in any case:", sum(is_case_hit),
+    "| in any control:", sum(is_control_hit), "\n")
+
+features_hits <- features |>
+  dplyr::left_join(
+    tibble::tibble(
+      ID             = rownames(hit_mat),
+      is_case_hit    = is_case_hit,
+      is_control_hit = is_control_hit
+    ),
+    by = "ID"
+  ) |>
+  dplyr::mutate(
+    is_case_hit    = tidyr::replace_na(is_case_hit,    FALSE),
+    is_control_hit = tidyr::replace_na(is_control_hit, FALSE)
+  )
+
+# Hit list = every spot in the top_k of at least one sample, case or control.
+# Background = every spot on the array.
+features_hits <- features_hits |> dplyr::mutate(is_hit = is_case_hit | is_control_hit)
+
+cat("Array:", nrow(features_hits),
+    "| Hit list (any sample):", sum(features_hits$is_hit),
+    "| Cases:", sum(features_hits$is_case_hit),
+    "| Controls:", sum(features_hits$is_control_hit), "\n")
+```
+
+```{r helpers}
+`%||%` <- function(a, b) if (!is.null(a) && length(a) > 0) a else b
+
+fisher_one <- function(a, b, c, d) {
+  tryCatch({
+    m  <- matrix(c(a, b, c, d), nrow = 2)
+    ft <- fisher.test(m, alternative = "greater")   # one-sided p: enrichment
+    ci <- fisher.test(m)$conf.int                   # two-sided 95% CI, for plotting
+    list(p = ft$p.value, or = as.numeric(ft$estimate), lo = ci[1], hi = ci[2])
+  }, error = function(e) list(p = 1, or = 1, lo = NA_real_, hi = NA_real_))
+}
+
+# Fisher's exact test per annotation category.
+# Three one-sided 2×2 tests per category:
+#   all hits vs array — is the hit list (any sample) enriched for this category? (primary)
+#   cases vs array    — are case hits enriched for this category vs background?
+#   controls vs array — same for controls
+#   cases vs controls — are case hits more enriched than control hits?
+# FDR corrected with Benjamini-Hochberg across all categories per annotation type.
+summarise_and_test <- function(df, col, sep = NULL, boring = character(0)) {
+  if (!col %in% names(df)) return(NULL)
+
+  n_array_df   <- nrow(df)
+  n_hit_df     <- sum(df$is_hit)
+  n_case_df    <- sum(df$is_case_hit)
+  n_control_df <- sum(df$is_control_hit)
+
+  if (!is.null(sep)) {
+    long <- df |>
+      dplyr::select(ID, is_case_hit, is_control_hit,
+                    annotation = dplyr::all_of(col)) |>
+      dplyr::filter(!is.na(annotation)) |>
+      dplyr::mutate(category = str_split(annotation, sep)) |>
+      tidyr::unnest(category) |>
+      dplyr::mutate(category = str_trim(category)) |>
+      dplyr::filter(nchar(category) > 0, !category %in% boring) |>
+      dplyr::select(ID, is_case_hit, is_control_hit, category)
+  } else {
+    long <- df |>
+      dplyr::select(ID, is_case_hit, is_control_hit,
+                    category = dplyr::all_of(col)) |>
+      dplyr::filter(!is.na(category), !category %in% boring)
+  }
+
+  if (nrow(long) == 0) return(NULL)
+  long <- dplyr::distinct(long, ID, category, .keep_all = TRUE)
+
+  keep_cats <- long |>
+    dplyr::count(category) |>
+    dplyr::filter(n >= min_n) |>
+    dplyr::slice_max(n, n = top_n) |>
+    dplyr::pull(category)
+
+  if (length(keep_cats) == 0) return(NULL)
+  long <- long |> dplyr::filter(category %in% keep_cats)
+
+  rows <- vector("list", length(keep_cats))
+  for (i in seq_along(keep_cats)) {
+    cat_i     <- keep_cats[i]
+    in_cat    <- long |> dplyr::filter(category == cat_i) |> dplyr::pull(ID)
+    n_cat     <- length(in_cat)
+    n_nocat   <- n_array_df - n_cat
+    n_hit_in  <- sum(df$ID %in% in_cat & df$is_hit)
+    n_case_in <- sum(df$ID %in% in_cat & df$is_case_hit)
+    n_ctrl_in <- sum(df$ID %in% in_cat & df$is_control_hit)
+    ft_hit <- fisher_one(n_hit_in, n_hit_df - n_hit_in,
+                         n_cat - n_hit_in, n_nocat - (n_hit_df - n_hit_in))
+    ft_ca <- fisher_one(n_case_in, n_case_df - n_case_in,
+                        n_cat - n_case_in, n_nocat - (n_case_df - n_case_in))
+    ft_co <- fisher_one(n_ctrl_in, n_control_df - n_ctrl_in,
+                        n_cat - n_ctrl_in, n_nocat - (n_control_df - n_ctrl_in))
+    ft_cc <- fisher_one(n_case_in, n_case_df - n_case_in,
+                        n_ctrl_in, n_control_df - n_ctrl_in)
+    rows[[i]] <- tibble::tibble(
+      category  = cat_i, n_cat = n_cat,
+      n_hit_in = n_hit_in, n_case_in = n_case_in, n_ctrl_in = n_ctrl_in,
+      pct_array = n_cat / n_array_df * 100,
+      pct_hit   = n_hit_in  / n_hit_df  * 100,
+      pct_case  = n_case_in / n_case_df * 100,
+      pct_ctrl  = n_ctrl_in / n_control_df * 100,
+      p_hit  = ft_hit$p, OR_hit = ft_hit$or, OR_hit_lo = ft_hit$lo, OR_hit_hi = ft_hit$hi,
+      p_case = ft_ca$p, OR_case = ft_ca$or, OR_case_lo = ft_ca$lo, OR_case_hi = ft_ca$hi,
+      p_ctrl = ft_co$p, OR_ctrl = ft_co$or, OR_ctrl_lo = ft_co$lo, OR_ctrl_hi = ft_co$hi,
+      p_cc   = ft_cc$p, OR_cc   = ft_cc$or
+    )
+  }
+
+  dplyr::bind_rows(rows) |>
+    dplyr::mutate(
+      fdr_hit  = p.adjust(p_hit,  method = "BH"),
+      fdr_case = p.adjust(p_case, method = "BH"),
+      fdr_ctrl = p.adjust(p_ctrl, method = "BH"),
+      fdr_cc   = p.adjust(p_cc,   method = "BH"),
+      sig_hit  = fdr_hit  < fdr_cutoff,
+      sig_case = fdr_case < fdr_cutoff,
+      sig_ctrl = fdr_ctrl < fdr_cutoff,
+      sig_cc   = p_cc     < fdr_cutoff   # cases vs controls: uncorrected p
+    )
+}
+
+strip_values <- function(x) {
+  x |> str_replace_all(":\\s*[0-9.]+", "") |>
+    str_replace_all(";\\s*;", ";") |>
+    str_remove("^;|;$") |> str_trim()
+}
+```
+
+```{r prep_columns}
+BORING_CLASSES <- c("Predicted intracellular proteins",
+                    "Housekeeping proteins",
+                    "Human disease related genes")
+
+flag_cols <- c(
+  "Secreted" = "is_secreted", "Membrane" = "is_membrane",
+  "Transmembrane" = "is_transmembrane", "Extracellular" = "is_extracellular",
+  "Cell junction" = "is_cell_junction", "Vesicle/endosome" = "is_vesicle",
+  "Nuclear" = "is_nuclear", "Cytoplasmic" = "is_cytoplasmic",
+  "Mitochondrial" = "is_mitochondrial", "ER" = "is_er",
+  "Golgi" = "is_golgi", "Synaptic" = "is_synaptic_kw",
+  "Neuronal" = "is_neuronal_kw", "Receptor" = "is_receptor",
+  "Kinase" = "is_kinase", "Ion channel" = "is_ion_channel",
+  "GPCR" = "is_gpcr", "Transporter" = "is_transporter",
+  "Protease" = "is_protease", "Cell adhesion" = "is_cell_adhesion",
+  "Transcription factor" = "is_transcription_factor",
+  "Ubiquitin" = "is_ubiquitin", "Immune" = "is_immune",
+  "Apoptosis" = "is_apoptosis", "Disease" = "is_disease_kw"
+)
+
+present_flags <- flag_cols[flag_cols %in% names(features_hits)]
+flag_matrix   <- features_hits[, unname(present_flags), drop = FALSE]
+flag_labels   <- names(present_flags)
+features_hits$kw_flags <- apply(flag_matrix, 1, function(row) {
+  active <- flag_labels[as.logical(row)]
+  if (length(active) == 0) NA_character_ else paste(active, collapse = ";")
+})
+
+sn_col        <- names(features_hits)[str_detect(names(features_hits), "rna_single_nuclei_brain_specific_ncpm$")]
+sn_neuron_col <- names(features_hits)[str_detect(names(features_hits), "rna_single_nuclei_brain_neurons_specific_ncpm$")]
+reg_col       <- names(features_hits)[str_detect(names(features_hits), "rna_brain_regional_specific_ntpm$")]
+tissue_col    <- names(features_hits)[str_detect(names(features_hits), "protein_tissue_specific_intensity$")]
+cluster_col   <- names(features_hits)[str_detect(names(features_hits), "brain_expression_cluster$")]
+subcell_col   <- names(features_hits)[str_detect(names(features_hits), "subcellular_main_location$")]
+subcell_col   <- if (length(subcell_col) == 1) subcell_col else "subcell_location"
+sep_sc        <- if (any(str_detect(subcell_col, "main"))) "," else ";"
+
+if (length(sn_col) == 1)
+  features_hits$snrna_brain   <- strip_values(features_hits[[sn_col]])
+if (length(sn_neuron_col) == 1)
+  features_hits$snrna_neuron  <- strip_values(features_hits[[sn_neuron_col]])
+if (length(reg_col) == 1)
+  features_hits$brain_region  <- str_to_title(strip_values(features_hits[[reg_col]]))
+if (length(tissue_col) == 1)
+  features_hits$tissue_spec   <- strip_values(features_hits[[tissue_col]])
+if (length(cluster_col) == 1)
+  features_hits$brain_cluster <- str_trim(
+    str_extract(features_hits[[cluster_col]], "(?<=:\\s).+"))
+
+ann_col_map <- list(
+  subcell         = list(col = subcell_col,     sep = sep_sc),
+  protein_class   = list(col = "protein_class", sep = ","),
+  flags           = list(col = "kw_flags",      sep = ";"),
+  brain_celltypes = list(col = "snrna_brain",   sep = ";"),
+  brain_neurons   = list(col = "snrna_neuron",  sep = ";"),
+  brain_region    = list(col = "brain_region",  sep = ";"),
+  tissue          = list(col = "tissue_spec",   sep = ";"),
+  brain_cluster   = list(col = "brain_cluster", sep = NULL)
+)
+
+cat("Annotation columns prepared\n")
+```
+
+```{r run_stats}
+stats_all <- list()
+
+run_stats <- function(key, col, sep = NULL, boring = character(0)) {
+  message("  ", key)
+  stats_all[[key]] <<- summarise_and_test(features_hits, col,
+                                           sep = sep, boring = boring)
+}
+
+run_stats("subcell",        subcell_col,     sep = sep_sc)
+run_stats("protein_class",  "protein_class", sep = ",", boring = BORING_CLASSES)
+run_stats("flags",          "kw_flags",      sep = ";")
+if ("snrna_brain"   %in% names(features_hits)) run_stats("brain_celltypes", "snrna_brain",   sep = ";")
+if ("snrna_neuron"  %in% names(features_hits)) run_stats("brain_neurons",   "snrna_neuron",  sep = ";")
+if ("brain_region"  %in% names(features_hits)) run_stats("brain_region",    "brain_region",  sep = ";")
+if ("tissue_spec"   %in% names(features_hits)) run_stats("tissue",          "tissue_spec",   sep = ";")
+if ("brain_cluster" %in% names(features_hits)) {
+  non_specific <- grep("^Non-specific",
+                       unique(na.omit(features_hits$brain_cluster)), value = TRUE)
+  run_stats("brain_cluster", "brain_cluster", boring = non_specific)
+}
+
+stats_df <- purrr::map_dfr(names(stats_all), function(nm) {
+  if (is.null(stats_all[[nm]])) return(NULL)
+  stats_all[[nm]] |> dplyr::mutate(annotation_type = nm)
+}) |>
+  dplyr::select(annotation_type, category,
+                n_cat, n_hit_in, n_case_in, n_ctrl_in,
+                pct_array, pct_hit, pct_case, pct_ctrl,
+                OR_hit, OR_hit_lo, OR_hit_hi, fdr_hit, sig_hit,
+                OR_case, fdr_case, sig_case,
+                OR_ctrl, fdr_ctrl, sig_ctrl,
+                OR_cc, p_cc, fdr_cc, sig_cc) |>
+  dplyr::arrange(annotation_type, fdr_hit)
+
+dir.create(file.path(outdir, "plots"), showWarnings = FALSE, recursive = TRUE)
+write_csv(stats_df, file.path(outdir, "annotation_stats.csv"))
+
+# Significant categories: cases enriched vs array
+sig_cats <- stats_df |>
+  dplyr::filter(sig_hit, OR_hit > 1) |>
+  dplyr::arrange(desc(OR_hit))
+
+n_sig_all <- nrow(sig_cats)
+if (!is.null(focus_types)) {
+  sig_cats <- sig_cats |> dplyr::filter(annotation_type %in% focus_types)
+}
+cat("Enriched categories overall:", n_sig_all, "| shown after focus filter:", nrow(sig_cats), "\n")
+
+cat("\nSignificant case-enriched categories:\n")
+print(sig_cats |> dplyr::select(annotation_type, category,
+                                 OR_hit, fdr_hit, OR_cc, p_cc))
+```
+
+```{r cleveland_plots, fig.width=11}
+# ── Cleveland dot plots ───────────────────────────────────────────────────────
+# Grey = full array, blue = controls, orange = cases.
+# Black = all hits (top_k of any sample). Sorted by all-hits OR vs array.
+# * = FDR<0.05 all hits vs array.
+
+SOURCE_COLS  <- c("Full array" = "#898781",
+                  "All hits"   = "#0b0b0b",
+                  "Controls"   = "#2a78d6",
+                  "Cases"      = "#eb6834")
+SOURCE_SIZES <- c("Full array" = 2.5, "All hits" = 3.5, "Controls" = 2.8, "Cases" = 2.8)
+
+theme_clev <- theme_minimal(base_size = 11) +
+  theme(
+    panel.grid.major.y = element_blank(),
+    panel.grid.major.x = element_line(colour = "grey92", linewidth = 0.3),
+    panel.grid.minor   = element_blank(),
+    axis.text.y        = element_text(size = 10, colour = "grey25"),
+    axis.text.x        = element_text(size = 9,  colour = "grey50"),
+    axis.title.x       = element_text(size = 9,  colour = "grey50"),
+    plot.title         = element_text(face = "bold", size = 13),
+    plot.subtitle      = element_text(size = 9,  colour = "grey40"),
+    legend.position    = "top",
+    legend.text        = element_text(size = 9),
+    legend.key.size    = unit(0.8, "lines")
+  )
+
+make_cleveland <- function(data, title) {
+  if (is.null(data) || nrow(data) == 0) return(NULL)
+  d <- data |>
+    dplyr::arrange(OR_hit) |>
+    dplyr::mutate(
+      category  = factor(category, levels = category),
+      sig_label = ifelse(sig_hit, " *", "")
+    )
+  label_map <- setNames(paste0(as.character(d$category), d$sig_label),
+                        as.character(d$category))
+  d_long <- d |>
+    dplyr::select(category,
+                  "Full array" = pct_array,
+                  "All hits"   = pct_hit,
+                  "Controls"   = pct_ctrl,
+                  "Cases"      = pct_case) |>
+    tidyr::pivot_longer(-category, names_to = "source", values_to = "pct") |>
+    dplyr::mutate(source = factor(source,
+                                  levels = c("Full array","Controls","Cases","All hits")))
+  segs <- d_long |>
+    dplyr::group_by(category) |>
+    dplyr::summarise(xmin = min(pct), xmax = max(pct), .groups = "drop")
+  ggplot(d_long, aes(x = pct, y = category)) +
+    geom_segment(data = segs,
+                 aes(x = xmin, xend = xmax, y = category, yend = category),
+                 colour = "grey82", linewidth = 1.2, inherit.aes = FALSE) +
+    geom_point(aes(colour = source, size = source), shape = 16) +
+    scale_colour_manual(values = SOURCE_COLS,  name = NULL) +
+    scale_size_manual(  values = SOURCE_SIZES, name = NULL) +
+    scale_y_discrete(labels = label_map) +
+    scale_x_continuous(labels = function(x) paste0(round(x, 1), "%"),
+                       expand = expansion(mult = c(0.02, 0.05))) +
+    labs(
+      title    = title,
+      subtitle = sprintf(
+        "%s  |  %d on array  ·  %d in hit list (any sample)  |  sorted by hit-list enrichment  |  * FDR<%.2f all hits vs array",
+        hit_label, nrow(features_hits), sum(features_hits$is_hit), fdr_cutoff
+      ),
+      x = "% proteins", y = NULL
+    ) +
+    theme_clev
+}
+
+plot_meta <- list(
+  subcell         = "Subcellular main location",
+  protein_class   = "HPA protein class",
+  flags           = "UniProt keyword flags",
+  brain_celltypes = "snRNA brain cell types",
+  brain_neurons   = "snRNA brain neuron subtypes",
+  brain_region    = "Brain regional enrichment (bulk RNA)",
+  tissue          = "Protein tissue specificity (IHC)",
+  brain_cluster   = "Brain expression clusters (HPA)"
+)
+
+cleveland_plots <- list()
+for (nm in names(stats_all)) {
+  p <- make_cleveland(stats_all[[nm]], title = plot_meta[[nm]] %||% nm)
+  cleveland_plots[[nm]] <- p
+  if (!is.null(p)) print(p)
+}
+```
+
+```{r forest_plots, fig.width=9.5, fig.height=6, message=FALSE, warning=FALSE}
+# ── Forest plots: enrichment with 95% confidence intervals ───────────────────
+# One row per category. Large point = odds ratio of the whole hit list
+# against the array, bar = 95% CI, dashed line = 1 (no enrichment).
+# Filled = enriched at FDR < fdr_cutoff. Small orange / blue points = the
+# same odds ratio for the case and control hit lists, for comparison.
+show_groups <- TRUE    # FALSE = hide the small case / control points
+
+make_forest <- function(data, title, show_groups = TRUE) {
+  if (is.null(data) || nrow(data) == 0) return(NULL)
+  d <- data |>
+    dplyr::filter(n_hit_in > 0, is.finite(OR_hit)) |>   # OR of 0 has no place on a log axis
+    dplyr::arrange(OR_hit) |>
+    dplyr::mutate(
+      label  = paste0(toupper(substr(category, 1, 1)), substr(category, 2, nchar(category))),
+      y      = dplyr::row_number(),
+      sig    = ifelse(sig_hit & OR_hit > 1, "enriched", "ns"),
+      counts = sprintf("%d hits  ·  %.1f%% vs %.1f%%", n_hit_in, pct_hit, pct_array)
+    )
+  if (nrow(d) == 0) return(NULL)
+
+  g <- dplyr::bind_rows(
+    dplyr::transmute(d, y = y - 0.20, group = "Cases",
+                     or = OR_case, lo = OR_case_lo, hi = OR_case_hi),
+    dplyr::transmute(d, y = y - 0.36, group = "Controls",
+                     or = OR_ctrl, lo = OR_ctrl_lo, hi = OR_ctrl_hi)
+  ) |> dplyr::filter(is.finite(or), or > 0)
+
+  # Axis range from the main intervals, kept within sensible bounds
+  x_lo <- max(0.25, min(d$OR_hit_lo, na.rm = TRUE) * 0.9)
+  x_hi <- min(8,    max(d$OR_hit_hi, na.rm = TRUE) * 1.1)
+  x_lo <- min(x_lo, 0.8); x_hi <- max(x_hi, 1.5)
+  clamp <- function(v) pmin(pmax(v, x_lo), x_hi)
+
+  p <- ggplot() +
+    geom_vline(xintercept = 1, linetype = "dashed", colour = "grey55", linewidth = 0.5)
+
+  if (show_groups && nrow(g) > 0) {
+    p <- p +
+      geom_segment(data = g, aes(x = clamp(lo), xend = clamp(hi), y = y, yend = y, colour = group),
+                   linewidth = 0.45, alpha = 0.8) +
+      geom_point(data = dplyr::filter(g, or >= x_lo, or <= x_hi),
+                 aes(x = or, y = y, colour = group), size = 1.6) +
+      scale_colour_manual(values = c("Cases" = "#eb6834", "Controls" = "#2a78d6"), name = NULL)
+  }
+
+  p +
+    geom_segment(data = d, aes(x = clamp(OR_hit_lo), xend = clamp(OR_hit_hi),
+                               y = y + 0.12, yend = y + 0.12),
+                 linewidth = 0.9, colour = "#1b2130") +
+    geom_point(data = d, aes(x = clamp(OR_hit), y = y + 0.12, fill = sig),
+               shape = 21, size = 3.6, stroke = 0.9, colour = "#1b2130") +
+    geom_text(data = d, aes(x = x_hi * 1.07, y = y + 0.12, label = counts),
+              hjust = 0, size = 3.1, colour = "grey35") +
+    scale_fill_manual(values = c("enriched" = "#1b2130", "ns" = "white"),
+                      labels = c("enriched" = sprintf("All hits, FDR < %.2f", fdr_cutoff),
+                                 "ns"       = "All hits, not significant"),
+                      name = NULL) +
+    scale_x_log10(limits = c(x_lo, x_hi), oob = scales::oob_keep,
+                  breaks = c(0.25, 0.5, 0.75, 1, 1.5, 2, 3, 4, 6, 8)) +
+    scale_y_continuous(breaks = d$y, labels = d$label,
+                       expand = expansion(add = 0.6)) +
+    coord_cartesian(clip = "off") +
+    guides(fill = guide_legend(order = 1, override.aes = list(size = 3.6)),
+           colour = guide_legend(order = 2)) +
+    labs(
+      title    = title,
+      #subtitle = sprintf(
+       # "Odds ratio of being in the hit list (top %d of any sample) vs the whole array, 95%% CI  |  right: hits in group, %% of hit list vs %% of array",
+        #top_k),
+      x = "odds ratio", y = NULL
+    ) +
+    theme_minimal(base_size = 11) +
+    theme(
+      panel.grid.major.y = element_blank(),
+      panel.grid.minor   = element_blank(),
+      panel.grid.major.x = element_line(colour = "grey93", linewidth = 0.3),
+      axis.text.y        = element_text(size = 10.5, colour = "grey15"),
+      axis.text.x        = element_text(size = 9, colour = "grey45"),
+      axis.title.x       = element_text(size = 9, colour = "grey45"),
+      plot.title         = element_text(face = "bold", size = 14),
+      plot.subtitle      = element_text(size = 8.5, colour = "grey40"),
+      plot.title.position = "plot",
+      legend.position    = "top",
+      legend.justification = "left",
+      legend.text        = element_text(size = 9),
+      plot.margin        = margin(8, 150, 8, 8)
+    )
+}
+
+dir.create(file.path(outdir, "plots", "forest"), showWarnings = FALSE, recursive = TRUE)
+forest_plots <- list()
+for (nm in names(stats_all)) {
+  p <- make_forest(stats_all[[nm]], title = plot_meta[[nm]] %||% nm, show_groups = show_groups)
+  if (is.null(p)) next
+  forest_plots[[nm]] <- p
+  print(p)
+  h <- max(3.5, nrow(stats_all[[nm]]) * 0.3 + 2)
+  ggsave(file.path(outdir, "plots", "forest", paste0("forest_", nm, ".pdf")),
+         p, width = 9.5, height = h, limitsize = FALSE)
+  ggsave(file.path(outdir, "plots", "forest", paste0("forest_", nm, ".png")),
+         p, width = 9.5, height = h, dpi = 200, limitsize = FALSE)
+}
+```
+
+```{r patient_pct_setup}
+# ── Shared setup for patient % plots ─────────────────────────────────────────
+# Per-sample hit IDs and totals
+sample_hits <- as.data.frame(hit_mat) |>
+  tibble::rownames_to_column("ID") |>
+  tidyr::pivot_longer(-ID, names_to = "col_name", values_to = "hit") |>
+  dplyr::filter(hit) |>
+  dplyr::left_join(samples |> dplyr::select(col_name, group, sample_id),
+                   by = "col_name")
+
+sample_totals <- sample_hits |>
+  dplyr::count(col_name, sample_id, group, name = "n_hits_total")
+
+# For one category: return per-sample % of hits in that category
+patient_pct <- function(cat_name, col, sep) {
+  if (!col %in% names(features_hits)) return(NULL)
+  if (!is.null(sep)) {
+    in_cat <- features_hits |>
+      dplyr::filter(!is.na(.data[[col]])) |>
+      dplyr::mutate(cats = str_split(.data[[col]], sep)) |>
+      tidyr::unnest(cats) |>
+      dplyr::mutate(cats = str_trim(cats)) |>
+      dplyr::filter(cats == cat_name) |>
+      dplyr::distinct(ID)
+  } else {
+    in_cat <- features_hits |>
+      dplyr::filter(!is.na(.data[[col]]), .data[[col]] == cat_name) |>
+      dplyr::distinct(ID)
+  }
+  cat_ids <- in_cat$ID
+  sample_hits |>
+    dplyr::mutate(in_cat = ID %in% cat_ids) |>
+    dplyr::group_by(col_name, sample_id, group) |>
+    dplyr::summarise(n_in_cat = sum(in_cat), .groups = "drop") |>
+    dplyr::left_join(sample_totals, by = c("col_name","sample_id","group")) |>
+    dplyr::mutate(pct   = n_in_cat / n_hits_total * 100,
+                  group = factor(group, levels = c("case","control")))
+}
+
+# Build combined long table for all significant categories
+build_all_pct <- function(cats_df) {
+  purrr::map_dfr(seq_len(nrow(cats_df)), function(i) {
+    row      <- cats_df[i, ]
+    ann_type <- row$annotation_type
+    cat_name <- row$category
+    if (!ann_type %in% names(ann_col_map)) return(NULL)
+    col <- ann_col_map[[ann_type]]$col
+    sep <- ann_col_map[[ann_type]]$sep
+    if (is.null(col) || !col %in% names(features_hits)) return(NULL)
+    d <- patient_pct(cat_name, col, sep)
+    if (is.null(d)) return(NULL)
+    d |> dplyr::mutate(
+      category  = cat_name,
+      ann_type  = ann_type,
+      OR_hit    = row$OR_hit,   fdr_hit  = row$fdr_hit,
+      OR_cc     = row$OR_cc,    p_cc     = row$p_cc,
+      array_pct = row$pct_array
+    )
+  })
+}
+
+GROUP_COLS <- c("case" = "#eb6834", "control" = "#2a78d6")
+GROUP_LABS <- c("case" = "Cases",   "control" = "Controls")
+
+theme_box <- theme_minimal(base_size = 11) +
+  theme(
+    panel.grid.major.y = element_blank(),
+    panel.grid.major.x = element_line(colour = "grey92", linewidth = 0.3),
+    panel.grid.minor   = element_blank(),
+    strip.text         = element_text(face = "bold", size = 9, hjust = 0),
+    axis.text.y        = element_text(size = 10, face = "bold", colour = "grey25"),
+    axis.text.x        = element_text(size = 9,  colour = "grey50"),
+    axis.title.x       = element_text(size = 9,  colour = "grey50"),
+    plot.title         = element_text(face = "bold", size = 13),
+    plot.subtitle      = element_text(size = 9,  colour = "grey40"),
+    panel.spacing      = unit(1, "lines"),
+    legend.position    = "top",
+    legend.text        = element_text(size = 9)
+  )
+
+make_boxplot <- function(all_pct, cat_order, facet_labels,
+                          array_refs, title, subtitle) {
+  d <- all_pct |>
+    dplyr::mutate(category = factor(category, levels = cat_order))
+  ar <- array_refs |>
+    dplyr::mutate(category = factor(category, levels = cat_order))
+
+  ggplot(d, aes(x = pct, y = group, colour = group, fill = group)) +
+    geom_vline(data = ar,
+               aes(xintercept = array_pct),
+               colour = "grey65", linetype = "dashed",
+               linewidth = 0.6, inherit.aes = FALSE) +
+    geom_boxplot(width = 0.45, linewidth = 0.7,
+                 outlier.shape = NA, alpha = 0.25) +
+    # Median as a tall tick: with whole-number hit counts the median often
+    # sits exactly on a box edge, where the built-in median line is invisible
+    stat_summary(fun = median, geom = "point", orientation = "y",
+                 shape = 124, size = 8, show.legend = FALSE) +
+    # Small sideways jitter too: percentages come in steps of ~1%,
+    # so without it patients stack on top of each other
+    geom_jitter(height = 0.14, width = 0.25, size = 1.8, alpha = 0.7) +
+    facet_wrap(~ category, ncol = 1, scales = "free_x",
+               labeller = labeller(category = facet_labels)) +
+    scale_colour_manual(values = GROUP_COLS, labels = GROUP_LABS, name = NULL) +
+    scale_fill_manual(  values = GROUP_COLS, labels = GROUP_LABS, name = NULL) +
+    scale_y_discrete(labels = GROUP_LABS) +
+    scale_x_continuous(labels = function(x) paste0(round(x, 1), "%"),
+                       expand = expansion(mult = c(0.02, 0.05))) +
+    labs(title = title, subtitle = subtitle,
+         x = "% of patient's hits in this category", y = NULL) +
+    theme_box
+}
+
+cat("Patient % setup done\n")
+```
+
+```{r patient_pct_clean, fig.width=9, message=FALSE, warning=FALSE}
+# ── Version 1: Clean — no statistics ─────────────────────────────────────────
+# Shows the per-patient distribution for all case-significant categories.
+# Sorted by all-hits OR vs array (descending). No p-values shown.
+
+if (nrow(sig_cats) == 0) {
+  message("No significant categories")
+} else {
+  all_pct_clean <- build_all_pct(sig_cats)
+
+  cat_order_clean <- sig_cats |>
+    dplyr::arrange(dplyr::desc(OR_hit)) |>
+    dplyr::pull(category)
+
+  facet_labels_clean <- sig_cats |>
+    dplyr::mutate(label = sprintf("%s  (all hits vs array: OR = %.2f)", category, OR_hit)) |>
+    dplyr::select(category, label) |>
+    tibble::deframe()
+
+  array_refs_clean <- sig_cats |>
+    dplyr::select(category, array_pct = pct_array)
+
+  p_clean <- make_boxplot(
+    all_pct      = all_pct_clean,
+    cat_order    = cat_order_clean,
+    facet_labels = facet_labels_clean,
+    array_refs   = array_refs_clean,
+    title        = "Per-patient % hits in categories enriched in the hit list",
+    subtitle     = sprintf(
+      "%s  |  categories significant by Fisher's exact test FDR<%.2f (all hits vs array)  |  sorted by OR  |  dashed = array %%",
+      hit_label, fdr_cutoff
+    )
+  )
+  print(p_clean)
+}
+```
+
+```{r patient_pct_fisher, fig.width=9, message=FALSE, warning=FALSE}
+# ── Version 2: With Fisher cases vs controls ──────────────────────────────────
+# Same layout but facet labels include Fisher OR_cc and FDR_cc
+# (cases vs controls directly). Sorted by OR_cc so most case-specific
+# categories are at the top.
+# Note: OR_cc compares case hit composition vs control hit composition,
+# controlling for the overall difference in hit counts between groups.
+
+if (nrow(sig_cats) == 0) {
+  message("No significant categories")
+} else {
+  all_pct_fisher <- build_all_pct(sig_cats)
+
+  # Sort by OR_cc descending (most case-specific at top)
+  cat_order_fisher <- sig_cats |>
+    dplyr::arrange(dplyr::desc(OR_cc)) |>
+    dplyr::pull(category)
+
+  facet_labels_fisher <- sig_cats |>
+    dplyr::mutate(
+      sig_cc_label = ifelse(sig_cc, "*", ""),
+      label = sprintf(
+        "%s\nall hits vs array: OR=%.2f FDR=%.3f  |  cases vs controls: OR=%.2f p=%.3f%s",
+        category, OR_hit, fdr_hit, OR_cc, p_cc, sig_cc_label
+      )
+    ) |>
+    dplyr::select(category, label) |>
+    tibble::deframe()
+
+  array_refs_fisher <- sig_cats |>
+    dplyr::select(category, array_pct = pct_array)
+
+  p_fisher <- make_boxplot(
+    all_pct      = all_pct_fisher,
+    cat_order    = cat_order_fisher,
+    facet_labels = facet_labels_fisher,
+    array_refs   = array_refs_fisher,
+    title        = "Per-patient % hits — with Fisher cases vs controls",
+    subtitle     = sprintf(
+      "%s  |  sorted by case/control OR  |  * = p<%.2f cases vs controls (uncorrected)  |  dashed = array %%",
+      hit_label, fdr_cutoff
+    )
+  )
+  print(p_fisher)
+}
+```
+
+```{r protein_plots_setup}
+# ── Per-protein plots for each significant category ──────────────────────────
+# One figure per category in sig_cats. Each row is one protein (array spot),
+# each point is one patient's centred log2 MFI for that protein (each
+# sample's median is 0, so samples are comparable), cases next to
+# controls. Solid points = the protein is in that patient's top_k (a hit);
+# faint points = it is not.
+
+mfi <- read_csv(mfi_file, show_col_types = FALSE)
+mfi_mat <- mfi |>
+  dplyr::select(spot_id, dplyr::all_of(matched)) |>
+  tibble::column_to_rownames("spot_id") |>
+  as.matrix()
+stopifnot(all(rownames(hit_mat) %in% rownames(mfi_mat)))
+
+gene_of <- if ("gene_primary" %in% names(features_hits)) {
+  dplyr::coalesce(features_hits$gene_primary, str_extract(features_hits$Name, "^[^|]+"))
+} else {
+  str_extract(features_hits$Name, "^[^|]+")
+}
+
+# One row per spot: label and how many cases / controls it is a hit in
+spot_info <- tibble::tibble(
+  ID     = features_hits$ID,
+  gene   = gene_of,
+  is_hit = features_hits$is_hit
+) |>
+  dplyr::mutate(
+    n_case = rowSums(hit_mat[, case_cols,    drop = FALSE])[ID],
+    n_ctrl = rowSums(hit_mat[, control_cols, drop = FALSE])[ID],
+    n_case = tidyr::replace_na(n_case, 0),
+    n_ctrl = tidyr::replace_na(n_ctrl, 0),
+    rate_diff = n_case / length(case_cols) - n_ctrl / length(control_cols),
+    label = sprintf("%s (%s)   %d/%d · %d/%d",
+                    gene, str_extract(ID, "[^.]+$"),
+                    n_case, length(case_cols), n_ctrl, length(control_cols))
+  )
+
+spots_in_category <- function(cat_name, col, sep) {
+  if (!is.null(sep)) {
+    features_hits |>
+      dplyr::filter(!is.na(.data[[col]])) |>
+      dplyr::mutate(cats = str_split(.data[[col]], sep)) |>
+      tidyr::unnest(cats) |>
+      dplyr::filter(str_trim(cats) == cat_name) |>
+      dplyr::pull(ID) |> unique()
+  } else {
+    features_hits |>
+      dplyr::filter(!is.na(.data[[col]]), .data[[col]] == cat_name) |>
+      dplyr::pull(ID) |> unique()
+  }
+}
+
+make_protein_plot <- function(cat_name, ann_type) {
+  col <- ann_col_map[[ann_type]]$col
+  sep <- ann_col_map[[ann_type]]$sep
+  if (is.null(col) || !col %in% names(features_hits)) return(NULL)
+
+  # Proteins of this category that are in the hit list, ranked
+  cand <- spot_info |>
+    dplyr::filter(ID %in% spots_in_category(cat_name, col, sep), is_hit)
+  cand <- if (rank_by == "difference") {
+    dplyr::arrange(cand, dplyr::desc(rate_diff), dplyr::desc(n_case))
+  } else {
+    dplyr::arrange(cand, dplyr::desc(n_case + n_ctrl))
+  }
+  n_total <- nrow(cand)
+  if (n_total == 0) return(NULL)
+
+  # Per-protein test: cases vs controls on centred log2 MFI (Wilcoxon rank-sum,
+  # two-sided). Run on EVERY hit-list protein in the category, not just the ones
+  # plotted, so the multiple-testing correction reflects the real number of tests.
+  test_one <- function(id) {
+    x <- mfi_mat[id, case_cols]; y <- mfi_mat[id, control_cols]
+    p <- tryCatch(suppressWarnings(stats::wilcox.test(x, y, exact = FALSE)$p.value),
+                  error = function(e) NA_real_)
+    tibble::tibble(ID = id, p_prot = p,
+                   med_diff = stats::median(x, na.rm = TRUE) - stats::median(y, na.rm = TRUE))
+  }
+  cand <- cand |>
+    dplyr::left_join(purrr::map_dfr(cand$ID, test_one), by = "ID") |>
+    dplyr::mutate(
+      adj_prot = stats::p.adjust(p_prot, method = protein_adj),
+      sig_prot = !is.na(adj_prot) & adj_prot < protein_fdr,
+      label    = paste0(label, ifelse(sig_prot, "  *", ""))
+    )
+  n_sig_prot <- sum(cand$sig_prot)
+  if (rank_by == "significance")
+    cand <- dplyr::arrange(cand, p_prot, dplyr::desc(n_case + n_ctrl))   # NA p-values last
+
+  # Still plot the top proteins by hits (as before); significant ones are highlighted
+  cand <- utils::head(cand, top_proteins)
+
+  d <- purrr::map_dfr(seq_len(nrow(cand)), function(i) {
+    id <- cand$ID[i]
+    tibble::tibble(label    = cand$label[i],
+                   col_name = colnames(hit_mat),
+                   mfi      = mfi_mat[id, colnames(hit_mat)],
+                   is_top   = hit_mat[id, ])
+  }) |>
+    dplyr::left_join(samples |> dplyr::select(col_name, group), by = "col_name") |>
+    dplyr::mutate(
+      label = factor(label, levels = rev(cand$label)),   # best-ranked at the top
+      group = factor(group, levels = c("control", "case"))
+    )
+
+  dodge <- position_dodge(width = 0.8)
+  body  <- if (plot_shape == "violin") {
+    geom_violin(position = dodge, width = 0.8, linewidth = 0.5, alpha = 0.25,
+                scale = "width")
+  } else {
+    geom_boxplot(position = dodge, width = 0.65, linewidth = 0.5,
+                 outlier.shape = NA, alpha = 0.25)
+  }
+
+  # Shaded band behind the rows that are significant (x is the protein axis, flipped below)
+  band <- cand |>
+    dplyr::filter(sig_prot) |>
+    dplyr::mutate(pos = match(label, levels(d$label)))
+
+  p <- ggplot(d, aes(x = label, y = mfi, colour = group, fill = group)) +
+    geom_rect(data = band, inherit.aes = FALSE, show.legend = FALSE,
+              aes(xmin = pos - 0.5, xmax = pos + 0.5, ymin = -Inf, ymax = Inf),
+              fill = "#f3d36b", alpha = 0.35) +
+    body +
+    # group = group keeps the dots in the same two lanes as the boxes;
+    # without it they are also split by is_top into four lanes
+    geom_point(aes(alpha = is_top, size = is_top, group = group),
+               position = position_jitterdodge(jitter.width = 0.18,
+                                               dodge.width  = 0.8, seed = 1)) +
+    scale_colour_manual(values = GROUP_COLS, labels = GROUP_LABS, name = NULL,
+                        breaks = c("case", "control")) +
+    scale_fill_manual(  values = GROUP_COLS, labels = GROUP_LABS, name = NULL,
+                        breaks = c("case", "control")) +
+    scale_alpha_manual(values = c(`TRUE` = 0.9, `FALSE` = 0.2),
+                       labels = c(`TRUE` = sprintf("in patient's top %d", top_k),
+                                  `FALSE` = "not in top"), name = NULL) +
+    scale_size_manual( values = c(`TRUE` = 1.8, `FALSE` = 0.9),
+                       labels = c(`TRUE` = sprintf("in patient's top %d", top_k),
+                                  `FALSE` = "not in top"), name = NULL) +
+    coord_flip() +
+    labs(
+      title    = cat_name,
+      subtitle = sprintf(
+        "%s  |  %d of %d hit-list proteins shown, ranked by %s  |  each point = one patient  |  label: hits in cases · controls\nshaded and * = cases differ from controls (Wilcoxon, %s < %.2f, %d of %d proteins tested)",
+        ann_type, nrow(cand), n_total,
+        switch(rank_by,
+               significance = "cases vs controls p-value",
+               difference   = "case minus control hit rate",
+               "number of samples hit"),
+        if (protein_adj == "none") "p" else "FDR", protein_fdr, n_sig_prot, n_total
+      ),
+      x = NULL, y = "centred log2 MFI (0 = sample median)"
+    ) +
+    theme_box +
+    theme(axis.text.y = element_text(size = 12, face = "plain"))
+
+  list(plot = p, n = nrow(cand))
+}
+```
+
+```{r protein_plots, fig.width=10, fig.height=9, message=FALSE, warning=FALSE}
+dir.create(file.path(outdir, "plots", "protein_plots"),
+           showWarnings = FALSE, recursive = TRUE)
+
+for (i in seq_len(nrow(sig_cats))) {
+  res <- make_protein_plot(sig_cats$category[i], sig_cats$annotation_type[i])
+  if (is.null(res)) next
+  print(res$plot)
+
+  fname <- sprintf("%02d_%s_%s", i, sig_cats$annotation_type[i],
+                   str_replace_all(sig_cats$category[i], "[^A-Za-z0-9]+", "_"))
+  h <- max(4, res$n * 0.3 + 2)
+  ggsave(file.path(outdir, "plots", "protein_plots", paste0(fname, ".pdf")),
+         res$plot, width = 10, height = h, limitsize = FALSE)
+  ggsave(file.path(outdir, "plots", "protein_plots", paste0(fname, ".png")),
+         res$plot, width = 10, height = h, dpi = 150, limitsize = FALSE)
+}
+```
+
+```{r save, message=FALSE}
+# ── Save Cleveland plots ──────────────────────────────────────────────────────
+plot_names <- c(
+  subcell         = "01_subcellular_location",
+  protein_class   = "02_protein_class",
+  flags           = "03_keyword_flags",
+  brain_celltypes = "04_brain_celltypes",
+  brain_neurons   = "05_brain_neurons",
+  brain_region    = "06_brain_regions",
+  tissue          = "07_tissue_specificity",
+  brain_cluster   = "08_brain_clusters"
+)
+
+for (nm in names(cleveland_plots)) {
+  if (is.null(cleveland_plots[[nm]])) next
+  fname  <- plot_names[nm] %||% nm
+  n_cats <- if (!is.null(stats_all[[nm]])) nrow(stats_all[[nm]]) else 20
+  h      <- max(5, n_cats * 0.38 + 2.5)
+  ggsave(file.path(outdir, "plots", paste0(fname, ".pdf")),
+         cleveland_plots[[nm]], width = 11, height = h)
+  ggsave(file.path(outdir, "plots", paste0(fname, ".png")),
+         cleveland_plots[[nm]], width = 11, height = h, dpi = 150)
+}
+
+# ── Save patient % plots ──────────────────────────────────────────────────────
+if (nrow(sig_cats) > 0) {
+  h_box <- max(4, nrow(sig_cats) * 2)
+
+  ggsave(file.path(outdir, "plots", "patient_pct_clean.pdf"),
+         p_clean, width = 9, height = h_box, limitsize = FALSE)
+  ggsave(file.path(outdir, "plots", "patient_pct_clean.png"),
+         p_clean, width = 9, height = h_box, dpi = 150, limitsize = FALSE)
+
+  ggsave(file.path(outdir, "plots", "patient_pct_fisher.pdf"),
+         p_fisher, width = 9, height = h_box, limitsize = FALSE)
+  ggsave(file.path(outdir, "plots", "patient_pct_fisher.png"),
+         p_fisher, width = 9, height = h_box, dpi = 150, limitsize = FALSE)
+}
+
+message("All plots saved to ", file.path(outdir, "plots"))
+```

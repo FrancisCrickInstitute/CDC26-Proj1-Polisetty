@@ -1,0 +1,267 @@
+---
+title: "HuProt expression UMAPs (all HPA contexts)"
+output: html_notebook
+editor_options:
+  chunk_output_type: inline
+---
+
+```{r setup, message=FALSE}
+#Download Human Protein Atlas UMAP clusters
+#Map the hit list onto the UMAP clusters 
+
+
+
+rm(list=ls())
+suppressPackageStartupMessages({
+  library(readr); library(dplyr); library(tidyr); library(stringr)
+  library(purrr); library(ggplot2); library(umap); library(patchwork)
+})
+
+# ── Parameters ────────────────────────────────────────────────────────────────
+ranks_file    <- "within_sample_top100_ranks.csv"
+samples_file  <- "samples.csv"
+features_file <- "pipeline_output/feature_matrix.csv"
+hpa_file      <- "proteinatlas.tsv"
+outdir        <- "pipeline_output"
+top_k         <- 100    # hit = rank 1..top_k within a sample (max 100)
+umap_seed     <- 42
+n_neighbors   <- 15
+min_dist      <- 0.1
+n_pcs         <- 30
+n_groups      <- 10     # cluster groups given their own colour; the rest = "Other"
+
+# One entry per HPA context. `file` = dense long-format HPA download
+# (one row per gene x sample), `url` = HPA zip it is downloaded from (once,
+# skipped if the TSV already exists), `cluster_col` = matching cluster column
+# in the feature matrix. A context whose download fails is skipped with a message.
+hpa_base <- "https://www.proteinatlas.org/download/tsv"
+datasets <- list(
+  brain       = list(file = "rna_brain_hpa.tsv",
+                     url = paste0(hpa_base, "/rna_brain_hpa.tsv.zip"),
+                     cluster_col = "brain_expression_cluster",
+                     title = "Brain subregions"),
+  tissue      = list(file = "rna_tissue_consensus.tsv",
+                     url = paste0(hpa_base, "/rna_tissue_consensus.tsv.zip"),
+                     cluster_col = "tissue_expression_cluster",
+                     title = "Tissue consensus"),
+  single_cell = list(file = "rna_single_cell_type.tsv",
+                     url = paste0(hpa_base, "/rna_single_cell_type.tsv.zip"),
+                     cluster_col = "single_cell_expression_cluster",
+                     title = "Single cell types"),
+  blood       = list(file = "rna_immune_cell.tsv",
+                     url = paste0(hpa_base, "/rna_immune_cell.tsv.zip"),
+                     cluster_col = "blood_expression_cluster",
+                     title = "Blood cells"),
+  cell_line   = list(file = "rna_celline.tsv",
+                     url = paste0(hpa_base, "/rna_celline.tsv.zip"),
+                     cluster_col = "cell_line_expression_cluster",
+                     title = "Cell lines")
+)
+```
+
+```{r load}
+ranks    <- read_csv(ranks_file,    show_col_types = FALSE)
+samples  <- read_csv(samples_file,  show_col_types = FALSE)
+features <- read_csv(features_file, show_col_types = FALSE)
+
+# Ensembl <-> UniProt map (one row per UniProt)
+hpa_map <- read_tsv(hpa_file, show_col_types = FALSE) |>
+  dplyr::select(Ensembl, Uniprot) |>
+  dplyr::filter(!is.na(Uniprot), !is.na(Ensembl)) |>
+  dplyr::distinct(Uniprot, .keep_all = TRUE)
+```
+
+```{r hits}
+# ── Hit calling from within-sample ranks ──────────────────────────────────────
+# ranks file: one row per spot, one column per sample.
+# Value = that spot's rank by MFI within the sample (1 = strongest),
+# 0 = outside the sample's top 100. A spot is a hit in a sample if its
+# rank is between 1 and top_k. Every sample therefore has ~top_k hits.
+samples <- samples |> dplyr::mutate(col_name = as.character(sample_id))
+matched <- intersect(setdiff(names(ranks), c("spot_id", "Gene")), samples$col_name)
+stopifnot(length(matched) == nrow(samples))
+
+rank_mat <- ranks |>
+  dplyr::select(spot_id, dplyr::all_of(matched)) |>
+  tibble::column_to_rownames("spot_id") |>
+  as.matrix()
+hit_mat <- rank_mat >= 1 & rank_mat <= top_k
+
+case_cols    <- intersect(samples$col_name[samples$group == "case"],    colnames(hit_mat))
+control_cols <- intersect(samples$col_name[samples$group == "control"], colnames(hit_mat))
+
+is_case_hit    <- rowSums(hit_mat[, case_cols,    drop = FALSE]) >= 1
+is_control_hit <- rowSums(hit_mat[, control_cols, drop = FALSE]) >= 1
+
+hit_label <- sprintf("hit = top %d by MFI within a sample", top_k)
+cat("Hits per sample:", paste(range(colSums(hit_mat)), collapse = "-"),
+    "| spots hit in any case:", sum(is_case_hit),
+    "| in any control:", sum(is_control_hit), "\n")
+
+spot_hits <- tibble::tibble(ID = rownames(hit_mat),
+                            is_case_hit = is_case_hit, is_control_hit = is_control_hit)
+
+# Gene-level table: one row per gene. A gene is a hit if any of its spots is.
+gene_tab <- features |>
+  dplyr::select(ID, Uniprot = uniprot_canonical,
+                dplyr::any_of(unname(purrr::map_chr(datasets, "cluster_col")))) |>   # unname: a named vector would rename the columns
+  dplyr::filter(!is.na(Uniprot)) |>
+  dplyr::inner_join(hpa_map, by = "Uniprot") |>
+  dplyr::left_join(spot_hits, by = "ID") |>
+  dplyr::group_by(Ensembl) |>
+  dplyr::summarise(
+    is_case_hit    = any(is_case_hit,    na.rm = TRUE),
+    is_control_hit = any(is_control_hit, na.rm = TRUE),
+    is_hit         = is_case_hit | is_control_hit,   # hit list: any sample
+    dplyr::across(dplyr::ends_with("_expression_cluster"), dplyr::first),
+    .groups = "drop"
+  )
+
+cat("Genes on array with HPA mapping:", nrow(gene_tab),
+    "| in hit list (any sample):", sum(gene_tab$is_hit),
+    "| case hits:", sum(gene_tab$is_case_hit),
+    "| control hits:", sum(gene_tab$is_control_hit), "\n")
+```
+
+```{r functions}
+# Download one HPA zip (once) and unzip its TSV into the working directory
+fetch_hpa <- function(file, url) {
+  if (file.exists(file)) return(invisible(TRUE))
+  options(timeout = max(1200, getOption("timeout")))   # files are 100+ MB
+  zip_path <- paste0(file, ".zip")
+  cat("  downloading", url, "\n")
+  download.file(url, destfile = zip_path, mode = "wb")
+  unzip(zip_path, exdir = ".")
+  file.exists(file)
+}
+
+# Dense long-format HPA file -> genes x samples matrix, scaled per gene
+build_expr <- function(file) {
+  dense <- read_tsv(file, show_col_types = FALSE)
+  value_col  <- intersect(c("nTPM", "nCPM", "NX"), names(dense))[1]
+  sample_col <- setdiff(names(dense),
+                        c("Gene", "Gene name", "TPM", "pTPM", "nTPM", "nCPM", "NX"))[1]
+  if (is.na(value_col) || is.na(sample_col))
+    stop("Unexpected columns in ", file, ": ", paste(names(dense), collapse = ", "))
+  cat("  value =", value_col, "| samples from '", sample_col, "':",
+      dplyr::n_distinct(dense[[sample_col]]), "\n")
+
+  wide <- dense |>
+    dplyr::select(Gene, sample = dplyr::all_of(sample_col),
+                  value = dplyr::all_of(value_col)) |>
+    dplyr::filter(Gene %in% gene_tab$Ensembl) |>
+    dplyr::group_by(Gene, sample) |>
+    dplyr::summarise(value = mean(value, na.rm = TRUE), .groups = "drop") |>
+    tidyr::pivot_wider(names_from = sample, values_from = value, values_fill = 0)
+
+  m <- as.matrix(wide[, -1]); rownames(m) <- wide$Gene
+  m <- log1p(m)
+  m <- m[apply(m, 1, var) > 0, apply(m, 2, var) > 0, drop = FALSE]
+  t(scale(t(m)))          # pattern across samples, not absolute level
+}
+
+run_umap <- function(m) {
+  k   <- min(n_pcs, ncol(m) - 1)
+  pcs <- prcomp(m, center = TRUE, scale. = FALSE, rank. = k)$x
+  cfg <- umap.defaults
+  cfg$n_neighbors <- n_neighbors; cfg$min_dist <- min_dist; cfg$random_state <- umap_seed
+  set.seed(umap_seed)
+  lay <- umap(pcs, config = cfg)$layout
+  tibble::tibble(Ensembl = rownames(m), UMAP1 = lay[, 1], UMAP2 = lay[, 2])
+}
+
+# "Cluster 11: White matter - Signal transduction" -> group "White matter"
+annotate <- function(coords, cluster_col) {
+  d <- coords |> dplyr::left_join(gene_tab, by = "Ensembl")
+  lab <- if (cluster_col %in% names(d)) d[[cluster_col]] else NA_character_
+  lab <- str_trim(str_remove(lab, "^[^:]*:\\s*"))
+  grp <- str_trim(str_extract(lab, "^.+?(?=\\s-\\s)"))
+  grp <- dplyr::case_when(is.na(lab) ~ "Unannotated",
+                          str_detect(lab, "^Non-specific") ~ "Non-specific",
+                          is.na(grp) ~ lab, TRUE ~ grp)
+  top <- names(sort(table(grp[!grp %in% c("Unannotated", "Non-specific")]),
+                    decreasing = TRUE))[seq_len(n_groups)]
+  d$cluster_label <- lab
+  d$cluster_group <- ifelse(grp %in% c(top, "Unannotated", "Non-specific"), grp, "Other")
+  d
+}
+
+PAL <- c("#e8a838", "#8B4513", "#c0392b", "#8e44ad", "#1baf7a",
+         "#2a78d6", "#e87ba4", "#008300", "#6250d6", "#7f8c8d")
+
+theme_umap <- theme_minimal(base_size = 11) +
+  theme(panel.grid = element_blank(), axis.text = element_blank(),
+        axis.ticks = element_blank(),
+        axis.title = element_text(size = 9, colour = "grey50"),
+        plot.title = element_text(face = "bold", size = 12),
+        plot.subtitle = element_text(size = 9, colour = "grey40"),
+        legend.text = element_text(size = 8), legend.title = element_text(size = 9))
+
+plot_umap <- function(d, title) {
+  grey_groups <- c("Unannotated", "Non-specific", "Other")
+  bg <- d |> dplyr::filter(cluster_group %in% grey_groups)
+  fg <- d |> dplyr::filter(!cluster_group %in% grey_groups)
+  cols <- setNames(PAL[seq_along(unique(fg$cluster_group))], sort(unique(fg$cluster_group)))
+
+  # Zoom to the bulk of the points: a few stray genes far from everything
+  # else would otherwise stretch the axes and squash the plot flat.
+  zoom <- function(v) { q <- quantile(v, c(0.001, 0.999)); q + c(-1, 1) * 0.05 * diff(q) }
+  view <- coord_cartesian(xlim = zoom(d$UMAP1), ylim = zoom(d$UMAP2))
+
+  p_clu <- ggplot(mapping = aes(UMAP1, UMAP2)) +
+    geom_point(data = bg, colour = "grey88", size = 0.3, alpha = 0.6) +
+    geom_point(data = fg, aes(colour = cluster_group), size = 0.5, alpha = 0.8) +
+    scale_colour_manual(values = cols, name = "Cluster group") +
+    guides(colour = guide_legend(override.aes = list(size = 3, alpha = 1))) +
+    labs(title = "HPA expression clusters",
+         subtitle = sprintf("%d genes", nrow(d)), x = "UMAP 1", y = "UMAP 2") +
+    theme_umap + view
+
+  hl <- function(flag, label, colour) {
+    h <- d[d[[flag]], ]
+    ggplot(mapping = aes(UMAP1, UMAP2)) +
+      geom_point(data = d, colour = "grey88", size = 0.3, alpha = 0.6) +
+      geom_point(data = h, colour = colour, size = 0.8, alpha = 0.8) +
+      labs(title = label,
+           subtitle = sprintf("%d of %d genes (%.1f%%)", nrow(h), nrow(d),
+                              100 * nrow(h) / nrow(d)),
+           x = "UMAP 1", y = "UMAP 2") +
+      theme_umap + view
+  }
+
+  # Top row: clusters and the full hit list. Bottom row: split by group.
+  (p_clu + hl("is_hit", "All hits (any sample)", "#0b0b0b")) /
+    (hl("is_case_hit", "Case hits", "#eb6834") +
+       hl("is_control_hit", "Control hits", "#2a78d6")) +
+    plot_annotation(
+      title = sprintf("%s: expression UMAP with hits overlaid (%s)",
+                      title, hit_label),
+      theme = theme(plot.title = element_text(face = "bold", size = 14)))
+}
+```
+
+```{r run_all, fig.width=14, fig.height=12, message=FALSE, warning=FALSE}
+dir.create(file.path(outdir, "plots"), showWarnings = FALSE, recursive = TRUE)
+umap_results <- list()
+
+for (nm in names(datasets)) {
+  ds <- datasets[[nm]]
+  ok <- tryCatch(fetch_hpa(ds$file, ds$url), error = function(e) {
+    cat("  download failed:", conditionMessage(e), "\n"); FALSE
+  })
+  if (!isTRUE(ok)) {
+    cat("Skipping", nm, "- file not available:", ds$file, "\n"); next
+  }
+  cat("\n==", ds$title, "==\n")
+  m <- build_expr(ds$file)
+  cat("  matrix:", nrow(m), "genes x", ncol(m), "samples\n")
+  d <- annotate(run_umap(m), ds$cluster_col)
+  umap_results[[nm]] <- d
+
+  p <- plot_umap(d, ds$title)
+  print(p)
+  ggsave(file.path(outdir, "plots", paste0("umap_", nm, ".pdf")), p, width = 14, height = 12)
+  ggsave(file.path(outdir, "plots", paste0("umap_", nm, ".png")), p, width = 14, height = 12, dpi = 150)
+  write_csv(d, file.path(outdir, paste0("umap_coordinates_", nm, ".csv")))
+}
+```
