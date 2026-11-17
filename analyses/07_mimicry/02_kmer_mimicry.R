@@ -23,8 +23,8 @@
 #    residues (density).
 # 4. Each set is compared with NDRAW random sets of background proteins drawn
 #    to match its length distribution (same length decile, one-for-one).
-#    Empirical one-sided p = P(null >= observed). The case set is also compared
-#    with the control set directly (permutation of set labels).
+#    Empirical one-sided p = P(null >= observed). The direct case against
+#    control permutation is missing (see the end of this file).
 #    Done for all viruses and for PRIORITY_VIRUSES only.
 #
 # Inputs : data/reference/*.fasta  (01_download_sequences.R)
@@ -203,4 +203,16 @@ for (k in K_VALUES) {
         ratio_density = o_mean / mean(draws[1, ]),
         p_density = (sum(draws[1, ] >= o_mean) + 1) / (NDRAW + 1),
         obs_frac_any = o_any, null_frac_any = mean(draws[2, ]),
-        p_frac_any = (sum(draws[2, ] >= o_any) + 1) / (NDRAW +
+        p_frac_any = (sum(draws[2, ] >= o_any) + 1) / (NDRAW + 1))
+    }
+  }
+}
+# shortcut: the file was cut off here on its branch. The end below was rebuilt by Jack.
+# It only closes the loops and writes the tables already built. The direct case
+# against control permutation and the figure named in the header were lost, and
+# must be restored by the author before this step is reported.
+sets_vs_background <- rbindlist(stats_rows)
+fwrite(sets_vs_background, file.path(OUT, "kmer_sets_vs_background.csv"))
+print(sets_vs_background)
+fwrite(match_rows, file.path(OUT, sprintf("kmer_matches_k%d.csv", K_MAIN)))
+message("Done. Outputs in ", normalizePath(OUT))
